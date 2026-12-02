@@ -283,6 +283,7 @@
     "frontend/src/pages/ProjectEntryBackdrop.tsx": "Core",
     "frontend/src/pages/ProjectEntryForm.tsx": "Core",
     "frontend/src/pages/ProjectEntryHeading.tsx": "Core",
+    "frontend/src/pages/ProjectEntryMatches.tsx": "Core",
     "frontend/src/pages/Digest.tsx": "Core",
     "frontend/src/pages/Settings.tsx": "Core",
     "frontend/src/pages/Setup.tsx": "Core",

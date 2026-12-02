@@ -72,6 +72,8 @@
 .project-entry-matches { border: 0; padding: 0; margin: 0; min-width: 0; }
 .project-entry-matches legend { font-size: 16px; font-weight: 600; margin-bottom: 10px; }
 .project-entry-matches .candidate small { display: block; color: var(--muted); overflow-wrap: anywhere; }
+.project-entry-match-label { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 10px; overflow-wrap: anywhere; }
+.project-entry-match-score { color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .project-entry-quick-shell .project-entry-tool { display: flex; align-items: center; gap: 8px; width: fit-content; margin: 0 0 12px; }
 .project-entry-quick-shell .project-entry-tool select { width: auto; }
 .project-entry-panel > .project-entry-tool { margin: 0 0 18px; max-width: 260px; }

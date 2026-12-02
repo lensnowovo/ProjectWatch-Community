@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
-import { AGENT_NAMES as LABEL, api, type AgentClient as Client, type AnalysisTarget, type CodexStatus, type Project } from "../api";
+import { AGENT_NAMES as LABEL, api, type AgentClient as Client, type AnalysisTarget, type CodexStatus, type Project, type ResolveResult } from "../api";
+import { entityIssue } from "../entityValidation";
 import { Page } from "../motion";
 import { useVisiblePoll } from "../Operational";
 import { ErrorNote, relTime } from "../ui";
 import ProjectEntryHeading from "./ProjectEntryHeading";
 import ProjectEntryForm from "./ProjectEntryForm";
+import ProjectEntryMatches, { companyChoices, projectEntryEntity, type MatchSelection } from "./ProjectEntryMatches";
 import "./agents.css";
 
 type Instance = Awaited<ReturnType<typeof api.instanceAgentConnections>>[number];
@@ -331,6 +333,9 @@ function NewAgentProject({ client, connectionId, nameField, quick, hybrid, analy
   const [auto, setAuto] = useState(true);
   const [name, setName] = useState("");
   const [files, setFiles] = useState<File[]>([]);
+  const [matches, setMatches] = useState<ResolveResult | null>(null);
+  const [review, setReview] = useState(false);
+  const [selected, setSelected] = useState<MatchSelection>(null);
   const [internal, setInternal] = useState(false);
   const [consent, setConsent] = useState(false);
   const [refreshedTarget, setRefreshedTarget] = useState<AnalysisTarget | null | undefined>(undefined);
@@ -347,20 +352,39 @@ function NewAgentProject({ client, connectionId, nameField, quick, hybrid, analy
   // Kept when authorization fails, so a retry authorizes it instead of creating a second project.
   const [made, setMade] = useState<Project | null>(null);
   const [grant, setGrant] = useState<Connection | null>(null);
+  const changeName = (value: string) => {
+    setName(value);
+    setMatches(null);
+    onError(null);
+  };
   const create = async () => {
     const binding = quick ? target?.binding : authorizedTarget ?? undefined;
     if (submitting.current || (hybrid && !binding)) return;
+    const input = name.trim();
+    if (quick && hybrid && !made) {
+      const issue = entityIssue({ legal_name: input });
+      if (issue) { onError(issue); return; }
+      if (review && selected === null) return;
+    }
     submitting.current = true;
     setBusy(true); onError(null); onGrantPending?.(true);
     let project = made;
     try {
       if (!project) {
+        if (quick && hybrid && !review) {
+          const result = matches ?? await api.resolve(input);
+          if (!mounted.current) return;
+          setMatches(result);
+          setReview(true);
+          return;
+        }
+        const candidate = typeof selected === "number" ? companyChoices(matches)[selected] : undefined;
         const drafts = new Set<string>();
         for (const file of files) {
           drafts.add((await api.draft(file)).draft_id);
           if (quick && !mounted.current) return;
         }
-        project = await api.createAgentProject(name.trim(), [...drafts], quick);
+        project = await api.createAgentProject(projectEntryEntity(input, candidate, true), [...drafts], quick);
         if (quick && !mounted.current) return;
         setMade(project);
       }
@@ -401,10 +425,14 @@ function NewAgentProject({ client, connectionId, nameField, quick, hybrid, analy
       }
     }
   };
+  if (quick && review && matches && !made) return <ProjectEntryMatches result={matches} name={name} selected={selected}
+    onSelect={setSelected} onBack={() => { setReview(false); setSelected(null); onError(null); }}
+    onConfirm={create} busy={busy} />;
   if (quick) return <>
-    <ProjectEntryForm name={name} files={files} onName={setName} onFiles={setFiles} onCreate={create} busy={busy} locked={!!made}
+    <ProjectEntryForm name={name} files={files} onName={changeName} onFiles={setFiles} onCreate={create} busy={busy} locked={!!made}
       unavailable={checkingAuto || (hybrid && !target)}
       action={made ? "继续设置" : canAuto ? "开始监控" : "创建项目"} secondary={secondary}
+      busyLabel={hybrid && !made ? "正在核对公司…" : undefined}
       notice={made && hybrid
         ? target ? `继续将使用 ${target.name}（${target.host}）分析。`
           : <>分析服务暂不可用。<Link to={`/projects/${made.id}`}>查看项目</Link></>

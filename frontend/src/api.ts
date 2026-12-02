@@ -627,6 +627,12 @@ export interface ResolveResult {
   notes: string;
   identity_notes?: string;
 }
+export type ProjectEntryEntity = {
+  legal_name: string;
+  entity_source?: "registry" | "ai_search" | "manual";
+  credit_code?: string;
+  location?: string;
+};
 export interface Preset {
   id: string;
   label: string;
@@ -927,11 +933,11 @@ export const api = {
     request<AgentAuto>("PUT", `/api/studio/projects/${id}/agent-auto`, body),
   runAgent: (id: string) => request<AgentAuto>("POST", `/api/studio/projects/${id}/agent-runs`),
   cancelAgentRun: (id: string, run: string) => request<AgentAuto>("POST", `/api/studio/projects/${id}/agent-runs/${run}/cancel`),
-  createAgentProject: (name: string, drafts: string[], newProjectOnly = false) => request<Project>("POST", "/api/studio/projects", {
-    entity: { legal_name: name }, consent: true, execution_mode: "agent", draft_ids: drafts,
+  createAgentProject: (entity: ProjectEntryEntity, drafts: string[], newProjectOnly = false) => request<Project>("POST", "/api/studio/projects", {
+    entity, consent: true, execution_mode: "agent", draft_ids: drafts,
     ...(newProjectOnly ? { new_project_only: true } : {}),
   }),
-  createNewApiProject: (entity: { legal_name: string; entity_source: string; credit_code?: string; location?: string },
+  createNewApiProject: (entity: ProjectEntryEntity,
     drafts: string[], attachmentAnalysisBinding: string) =>
     request<Project>("POST", "/api/studio/projects", {
     entity, consent: true, draft_ids: drafts, new_project_only: true, attachment_analysis_binding: attachmentAnalysisBinding,
