@@ -28,6 +28,17 @@ class Summaries(Research):
         monkeypatch.setattr(a, 'MAX_MATERIALS', 2)  # two materials per extraction request
         monkeypatch.setattr(self.pipeline, 'tools', lambda **kw: (None, None, SimpleNamespace(json=self.respond), None))
 
+    def add_peers(self, count):
+        from project_watch.studio.monitoring_contracts import EvidenceInput, EvidencePart
+
+        for i in range(count):
+            self.pipeline.evidence.save(EvidenceInput(
+                project_id=self.pid, source_key=f'competition:synthetic:{i}',
+                extraction_version='synthetic-peer', visibility='public', source_type='public_page',
+                read_scope='partial', parts=[EvidencePart(locator_kind='stored_text', locator='synthetic article',
+                                                         text=f'Peer {i} announced a product update.')],
+            ))
+
     def respond(self, system, user, **kwargs):
         payload = json.loads(user)
         kind = EXTRACT if EXTRACT in system else MERGE if MERGE in system else SYNTHESIS if SYNTHESIS in system else 'draft'
@@ -70,6 +81,10 @@ class Summaries(Research):
                 ref = payload['analysis'][page][group][int(index)]['refs'][0]
                 checks.append(dict(field=field, status='supported', reason='synthetic source match', standalone=True,
                                    evidence=[dict(ref=ref, quote=payload['evidence'][ref]['context'][:12])]))
+                if page == 'competition' and payload.get('bound_evidence'):
+                    checks[-1]['inference'] = 'direct'
+                    checks[-1]['impact_first'] = field == 'competition.sentences.0.summary'
+                    checks[-1]['development_adds_fact'] = field == 'competition.sentences.1.summary'
             return dict(checks=checks)
         review.prepare = lambda payload: {'issues': [], 'receipts': []}
         return review
@@ -192,6 +207,7 @@ def test_withdrawn_material_leaves_the_carried_facts(project):
 
 def test_manual_single_page_jobs_keep_the_cumulative_reading(project):
     project.add(2)
+    project.add_peers(2)
     calls = []
 
     def cumulative(system, user, **kwargs):
@@ -200,11 +216,13 @@ def test_manual_single_page_jobs_keep_the_cumulative_reading(project):
     project.pipeline.tools = lambda **kw: (None, None, SimpleNamespace(json=cumulative), None)
     execution, _, _ = project.summarize(targets=('competition',))
     assert execution.read_checkpoint(pd.MODE)['enabled'] is False
-    assert calls and 'previous_draft' in calls[0]
+    assert len(calls) == 1 and 'previous_draft' in calls[0]
+    assert all('Peer ' in source['text'] for source in calls[0]['materials'].values())
 
 
 def test_automatic_peer_summary_extracts_once_and_reuses_unchanged_facts(project, monkeypatch):
-    project.add(6)
+    project.add(2)
+    project.add_peers(6)
     original = project.respond
 
     def peer(system, user, **kwargs):
@@ -212,12 +230,18 @@ def test_automatic_peer_summary_extracts_once_and_reuses_unchanged_facts(project
         if EXTRACT in system:
             for point in answer['points']:
                 point['section'] = 'competition'
+        if SYNTHESIS in system:
+            opening, development = answer['competition']['sentences']
+            opening['text'] = '同行更新产品，公司需要验证自身方案的差异。'
+            development['text'] = '同行披露了产品更新。'
         return answer
 
     monkeypatch.setattr(project.pipeline, 'tools', lambda **kw: (None, None, SimpleNamespace(json=peer), None))
     first, result, calls = project.summarize(targets=('competition',), version='competition-summary:first')
     assert first.read_checkpoint(pd.MODE)['enabled'] is True
     assert len(of(calls, EXTRACT)) == 3 and len(of(calls, SYNTHESIS)) == 1
+    assert len(read(calls)) == 6 and all('Peer ' in source['text']
+        for batch in of(calls, EXTRACT) for source in batch['materials'].values())
     assert result['published'] == ['competition']
     assert len(pages.read(project.store, project.pid)['competition']['text']) > 0
     second, again, calls = project.summarize(targets=('competition',), version='competition-summary:next')

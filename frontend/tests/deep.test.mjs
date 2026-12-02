@@ -100,4 +100,10 @@ test("verdict tone: upper half favourable, bottom adverse, middle neutral", () =
   assert.equal(verdictTone("operations", "pressured"), "down");
   assert.equal(verdictTone("chain", "favorable"), "up");
   assert.equal(verdictTone("industry", "unclear"), "");
+  assert.equal(verdictTone("industry", "cooling"), "down");
+  assert.equal(verdictTone("industry", "consolidating"), "");
+  assert.equal(verdictTone("industry", "growing"), "up");
+  assert.equal(verdictTone("maturity", "mature"), "");
+  assert.equal(verdictTone("maturity", "dated"), "down");
+  assert.equal(verdictTone("consensus", "contrarian"), "");
 });

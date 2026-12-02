@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { motion, useReducedMotion } from "motion/react";
+import { useEffect, useRef, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { api, type SettingsView } from "../api";
-import { Page } from "../motion";
+import { EASE, Page } from "../motion";
 import { ErrorNote } from "../ui";
+import { AgentConnection } from "./Agents";
 
 type Results = Record<string, { ok: boolean | null; message: string }>;
 const SEARCH = [{ id: "deepseek", label: "DeepSeek Search", url: "https://platform.deepseek.com/api_keys" },
@@ -14,9 +16,39 @@ export function setupPassed(results: Results | null, provider: string): boolean 
   return results?.model?.ok === true && results?.[`search_${provider}`]?.ok === true;
 }
 
-export default function SetupPage({ onSaved }: { onSaved: (ready: boolean) => void }) {
-  const navigate = useNavigate();
-  const [apiMode, setApiMode] = useState(false);
+export default function SetupPage({ onSaved }: { onSaved: (settings: SettingsView) => void }) {
+  const [params] = useSearchParams();
+  const focusApi = params.get("mode") === "api";
+  const reduceMotion = useReducedMotion();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const apiHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { (focusApi ? apiHeading : heading).current?.focus(); }, [focusApi]);
+
+  const entrance = {
+    initial: reduceMotion ? false as const : { opacity: 0, y: 10 },
+    animate: { opacity: 1, y: 0 },
+  };
+  return <Page className="page-workspace setup-page">
+    <header className="settings-heading setup-heading">
+      <h1 ref={heading} tabIndex={-1}>连接 ProjectWatch</h1>
+      <p>可以只连接一种方式，也可以两种都连接。</p>
+    </header>
+    <div className="setup-connections">
+      <motion.section className="card setup-connection setup-connection--agent" aria-labelledby="setup-agent-title"
+        {...entrance} transition={{ duration: reduceMotion ? 0 : 0.38, ease: EASE }}>
+        <h2 id="setup-agent-title">Codex / WorkBuddy</h2>
+        <AgentConnection />
+      </motion.section>
+      <motion.section className="card setup-connection" aria-labelledby="setup-api-title"
+        {...entrance} transition={{ duration: reduceMotion ? 0 : 0.38, delay: reduceMotion ? 0 : 0.07, ease: EASE }}>
+        <h2 id="setup-api-title" ref={apiHeading} tabIndex={-1}>配置 API</h2>
+        <ApiConnection onSaved={onSaved} />
+      </motion.section>
+    </div>
+  </Page>;
+}
+
+function ApiConnection({ onSaved }: { onSaved: (settings: SettingsView) => void }) {
   const [saved, setSaved] = useState<SettingsView | null>(null);
   const [model, setModel] = useState({ protocol: "openai", base_url: "", model: "", api_key: "" });
   const [provider, setProvider] = useState("deepseek");
@@ -49,28 +81,18 @@ export default function SetupPage({ onSaved }: { onSaved: (ready: boolean) => vo
     setBusy(true); setError(null); setResults(null); setAttempted(true);
     try {
       // Patch just these two sections. Do not reset proxy, commercial keys, notifications or projects.
-      const next = await api.saveSettings({ model, preferred_mode: "api",
+      const next = await api.saveSettings({ model,
         search: { providers: [provider], keys: searchKey.trim() ? { [provider]: searchKey.trim() } : {} } });
-      setSaved(next); onSaved(next.model.ready);
+      setSaved(next); onSaved(next);
       setModel(m => ({ ...m, api_key: "" })); setSearchKey("");
       setResults(await api.testSetup());
     } catch (e) { setError(e); } finally { setBusy(false); }
   };
-  return <Page className="page-workspace setup-page">
-    <header className="settings-heading"><span className="muted small">首次使用</span>
-      <h1>选择使用方式</h1><p>连接已有 Agent，或让 ProjectWatch 独立运行。</p></header>
-    <div className="setup-grid">
-      <section className="card card-pad"><h2>已有 Codex / WorkBuddy</h2><p>通过对话研究项目，结果保存到这里。无需另外填写模型或搜索 Key。</p>
-        <button className="btn btn-primary" disabled={busy} onClick={async () => { setBusy(true); try { await api.saveSettings({ preferred_mode: "agent" }); navigate("/agents"); } catch(e) { setError(e); } finally { setBusy(false); } }}>连接已有 Agent →</button></section>
-      <section className="card card-pad"><h2>独立 API 模式</h2><p>配置一个模型和一个搜索服务，由本机后台按计划监控。</p>
-        <button className="btn" disabled={busy} onClick={() => setApiMode(true)}>配置模型与搜索</button></section>
-    </div>
-    {!apiMode && error != null && <ErrorNote error={error} />}
-    {apiMode && <>
-    {!saved ? (error ? <ErrorNote error={error} /> : <p role="status">正在读取配置…</p>) : <>
-      <fieldset className="setup-grid" disabled={busy}>
-        <section className="card card-pad setup-service">
-          <h2><span className="setup-number">01</span> AI 模型</h2>
+  if (!saved) return error ? <ErrorNote error={error} /> : <p role="status">正在读取配置…</p>;
+  return <>
+      <fieldset className="setup-fields" aria-label="模型与搜索服务" disabled={busy}>
+        <section className="setup-service">
+          <h3>AI 模型</h3>
           <label>选择服务<select value={saved.presets.find(p => p.base_url === model.base_url && p.model === model.model)?.id ?? (custom ? "custom" : "")}
             onChange={e => { const p = saved.presets.find(p => p.id === e.target.value); changed(); setCustom(e.target.value === "custom");
               setModel(p ? { protocol: p.protocol, base_url: p.base_url, model: p.model, api_key: "" }
@@ -90,8 +112,8 @@ export default function SetupPage({ onSaved }: { onSaved: (ready: boolean) => vo
             <label>模型名称<input value={model.model} onChange={e => { changed(); setModel({ ...model, model: e.target.value }); }} /></label>
           </details>
         </section>
-        <section className="card card-pad setup-service">
-          <h2><span className="setup-number">02</span> 搜索服务</h2>
+        <section className="setup-service">
+          <h3>搜索服务</h3>
           <label>选择服务<select value={provider} onChange={e => { changed(); setProvider(e.target.value); setSearchKey(""); }}>
             {SEARCH.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
           </select></label>
@@ -99,7 +121,6 @@ export default function SetupPage({ onSaved }: { onSaved: (ready: boolean) => vo
             placeholder={knownSearch ? "已保存，留空保留" : "粘贴搜索 API Key"}
             onChange={e => { changed(); setSearchKey(e.target.value); }} /></label>
           <a className="small" href={SEARCH.find(s => s.id === provider)?.url} target="_blank" rel="noopener noreferrer">前往服务商获取 Key ↗</a>
-          <p className="muted small">先选一个即可，之后可在设置中添加更多来源。</p>
         </section>
       </fieldset>
       <div className="setup-actions">
@@ -111,10 +132,8 @@ export default function SetupPage({ onSaved }: { onSaved: (ready: boolean) => vo
         <div aria-live="polite">{results && Object.entries(results).map(([id, r]) => <p key={id} className={r.ok ? "small" : "small text-warn"}>
           <strong>{id === "model" ? "模型" : "搜索"}</strong> · {r.message}</p>)}</div>
         {passed && <div className="setup-success"><strong>连接就绪</strong><p className="muted small">输入公司名，或上传一份 BP。确认公司后开始首轮整理。</p>
-          <Link className="btn btn-primary" to="/new">添加第一个项目 →</Link></div>}
+          <Link className="btn btn-primary" to="/new?mode=api">添加第一个项目 →</Link></div>}
         {attempted && !busy && !passed && <p className="muted small">未自动重试。请先核对服务商记录；可修改配置，或到完整设置处理连接问题。</p>}
       </div>
-    </>}
-    </>}
-  </Page>;
+  </>;
 }

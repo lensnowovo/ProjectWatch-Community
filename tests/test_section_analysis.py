@@ -57,6 +57,97 @@ def test_bad_reference_rejects_only_its_section_and_preserves_sources(host):
     assert not research.store.list_events(project_id=research.project_id)
 
 
+@pytest.mark.parametrize('comparable', [False, True])
+def test_competition_position_publishes_only_a_verified_scope(host, comparable):
+    from project_watch.studio.analyze_job import REVIEW_PROTOCOL
+    research, _, _ = host
+    research.execution.checkpoint(REVIEW_PROTOCOL, {'version': 6})
+    milestone = dict(text='合成公司的设备完成登记。', refs=['S1'])
+    borrowed_rank = dict(text='另一产品在其他市场的份额居首。', refs=['S1'])
+    comparison = dict(text='同一试验阶段的两款设备已完成登记。' if comparable
+                           else '对手收入高于本公司的原型验证进展。', refs=['S1'])
+    raw = {'position': {**part(), 'verdict': 'ahead', 'summary': '公司整体领先。',
+                        'for': [borrowed_rank, milestone], 'against': [comparison]}}
+
+    def review(system, payload):
+        value = reviewer(system, payload)
+        for check in value['checks']:
+            check['company_milestone'] = check['field'] == 'position.for.1.text'
+            check['like_for_like'] = comparable and check['field'] == 'position.against.0.text'
+        return value
+
+    result, view = apply(host, raw, review)
+    assert result['published'] == ['position']
+    position = view['analysis']['position']
+    assert position['summary'] == (comparison if comparable else milestone)['text']
+    assert position['verdict'] == 'unclear'
+    assert 'peer_evidence_scope' in position['reason_codes']
+    assert [item['text'] for item in position['for']] == [milestone['text']]
+    assert [item['text'] for item in position['against']] == ([comparison['text']] if comparable else [])
+
+
+@pytest.mark.parametrize('window', [24, {'months': 24}, {'months': 24, 'basis': '试验仍在招募。'}])
+def test_optional_competition_window_never_blocks_product_evidence(host, window):
+    from project_watch.studio.analyze_job import REVIEW_PROTOCOL
+    research, _, _ = host
+    research.execution.checkpoint(REVIEW_PROTOCOL, {'version': 7})
+    milestone = dict(text='合成公司的设备完成登记。', refs=['S1'])
+    raw = {'position': {**part(), 'for': [milestone], 'competition_window': window}}
+
+    def review(system, payload):
+        result = reviewer(system, payload)
+        for check in result['checks']:
+            check['company_milestone'] = check['field'] == 'position.for.0.text'
+        return result
+
+    result, view = apply(host, raw, review)
+    assert result['published'] == ['position']
+    position = view['analysis']['position']
+    assert position['summary'] == milestone['text']
+    if isinstance(window, dict) and window.get('basis'):
+        assert position['competition_window'] == {'basis': window['basis']}
+    else:
+        assert 'competition_window' not in position
+
+
+def test_position_reviewer_requires_the_boolean_in_the_response_field(host):
+    from project_watch.studio.analyze_job import REVIEW_PROTOCOL
+    research, _, _ = host
+    research.execution.checkpoint(REVIEW_PROTOCOL, {'version': 8})
+    milestones = [dict(text='合成公司的产品完成登记。', refs=['S1']),
+                  dict(text='合成公司的产品获得许可。', refs=['S1']),
+                  dict(text='合成公司的产品开始招募。', refs=['S1'])]
+    raw = {'position': {**part(), 'for': milestones}}
+
+    def review(system, payload):
+        assert section_analysis.POSITION_SCHEMA in system and payload['position_review_schema'] == 2
+        result = reviewer(system, payload)
+        result['checks'][0]['reason'] = 'company_milestone=true'
+        result['checks'][1]['company_milestone'] = True
+        result['checks'][2].update(company_milestone=True, inference='direct')
+        return result
+
+    result, view = apply(host, raw, review)
+    assert result['published'] == ['position']
+    assert view['analysis']['position']['summary'] == milestones[2]['text']
+    assert any('missing boolean company_milestone' in issue.get('reason', '')
+               for issue in result['sections']['position']['issues'])
+
+
+def test_competitor_news_can_publish_without_a_comparable_company_milestone(host):
+    from project_watch.studio.analyze_job import REVIEW_PROTOCOL
+    research, _, _ = host
+    research.execution.checkpoint(REVIEW_PROTOCOL, {'version': 6})
+    research.execution.checkpoint(section_analysis.SUMMARY_POLICY, {'withhold': True})
+    signal = dict(peer='Synthetic study', event='同行的试验开始招募。', impact='可关注该试验的设计。', refs=['S1'])
+    raw = {'position': {**part(), 'summary': '行业整体领先。', 'for': [],
+                        'peers': [signal['peer']], 'competition_signals': [signal]}}
+    result, view = apply(host, raw)
+    assert result['published'] == ['position']
+    assert view['analysis']['position']['summary'] == ''
+    assert view['analysis']['position']['competition_signals'][0]['event'] == signal['event']
+
+
 @pytest.mark.parametrize('retired', [None, [], ['operations']])
 def test_completion_uses_the_published_jobs_frozen_section_scope(host, retired):
     from project_watch.studio.analyze_job import SECTION_SCOPE
@@ -439,7 +530,7 @@ def test_guard_placeholder_is_repaired_and_not_counted_as_completed(host):
     assert outcomes['operations']['repaired_summary']['status'] == 'approved'
 
 
-@pytest.mark.parametrize('previous_version', [None, 1, 2, 3, 4])
+@pytest.mark.parametrize('previous_version', [None, 1, 2, 3, 4, 5])
 def test_new_attempt_inherits_collection_review_protocol(host, previous_version):
     from types import SimpleNamespace
 
@@ -463,7 +554,9 @@ def test_only_fresh_analysis_opts_into_new_review(host):
     from project_watch.studio import analyze_job
     research, _, _ = host
     analyze_job.freeze_review_protocol(research.execution, None, fresh=True)
-    assert analyze_job._review_version(research.execution) == 5
+    assert analyze_job._review_version(research.execution) == 8
+    protocol = research.execution.read_checkpoint(analyze_job.REVIEW_PROTOCOL)
+    assert protocol['position_company']['name'] == research.store.get_project(research.project_id)['name']
 
 
 def test_normalization_repair_does_not_drop_a_shifted_valid_point_twice(host):

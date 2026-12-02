@@ -33,3 +33,15 @@ def test_no_transitive_group_admission_from_one_supported_member():
     assert not group.admits(item(b, 'b'))
     proof = dict(actor='合成甲', action='公布ZX-101三期研究数据', quote_a=a, quote_b=a)
     assert not ev.identity_supported(a, reaction, proof)
+def test_periodic_report_reprint_can_match_across_publication_dates():
+    from project_watch.studio.events import plan_groups
+
+    lead = {'id': 'filing', 'title': '合成科技股份有限公司2024年年度报告',
+            'category': 'company', 'published_at': '2025-03-20', 'summary': '年报披露年度经营。'}
+    repost = {**lead, 'id': 'reprint', 'title': '合成科技新发布《合成科技股份有限公司2024年年度报告》',
+              'published_at': '2026-11-20'}
+    assert len(plan_groups([lead, repost], [])[0]) == 1
+    for title in ('审计师出具否定意见：合成科技股份有限公司2024年年度报告',
+                  '合成科技暂缓发布《合成科技股份有限公司2024年年度报告》',
+                  '交易所就《合成科技股份有限公司2024年年度报告》发出问询函'):
+        assert len(plan_groups([lead, {**repost, 'title': title}], [])[0]) == 2

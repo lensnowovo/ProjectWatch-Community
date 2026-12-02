@@ -1313,7 +1313,7 @@ class Pipeline:
 
     def triage(self, project_id: str, llm: LLM, project: dict, plan: dict,
                stage: Callable[[str], None], *, item_ids: set[str] | None = None, batch_size: int = TRIAGE_BATCH,
-               note: str = "") -> None:
+               note: str = "", on_reviewed=None) -> None:
         execution = getattr(self._execution_state, 'current', None)
         modern = self._triage_protocol(execution) == 2
         internal_evidence = self._impact_evidence(project_id, llm) if modern else None
@@ -1350,6 +1350,10 @@ class Pipeline:
             # The user's own exclusion rules apply before the model: blocked sources and other entities.
             blocked = []
             for b in batch:
+                if on_reviewed is not None and ev.quote_page(b['title'], b['url']):
+                    blocked.append({'id': b['id'], 'relevant': False, 'importance': 'routine',
+                                    'summary': b['title'], 'impact': ''})
+                    continue
                 rule = mon.rule_match(b, rules, names)
                 if rule:
                     self.monitor.count_hit(rule["id"])
@@ -1440,6 +1444,8 @@ class Pipeline:
                 results = [bound_impact(r, by_id[r['id']]['title'] + '\n' + self._triage_excerpt(by_id[r['id']]), allowed)
                            for r in results]
             self.store.save_triage(results)
+            if on_reviewed is not None:
+                on_reviewed({row['id'] for row in results})
             if hits:
                 self.monitor.add_hits(hits)
 
@@ -1911,15 +1917,34 @@ class Pipeline:
             confirmed.complete &= len(decided) == len(batch)
         return confirmed
 
-    def cluster(self, project_id: str, llm: LLM, stage: Callable[[str], None]) -> None:
+    def cluster(self, project_id: str, llm: LLM, stage: Callable[[str], None], *, reviewed_ids=None) -> None:
         """Fold newly triaged items into events; never merge reports with conflicting facts."""
         new_items = self.store.unclustered(project_id)
+        if reviewed_ids is not None:
+            new_items = [i for i in new_items if i['id'] in reviewed_ids
+                         and i['importance'] in ('major', 'notable')
+                         and i['category'] in ('company', 'competitor', 'industry', 'policy', 'chain')
+                         and i['body_status'] in ('article_body', 'partial_body', 'twin_body')
+                         and ev.parse_time(i['published_at']) is not None
+                         and json.loads(i['extra'] or '{}').get('triage_binding', {}).get('status') == 'bound']
         if not new_items:
             return
-        stage("合并同一事件的报道")
+        if reviewed_ids is None:
+            stage("合并同一事件的报道")
+        execution = getattr(self._execution_state, 'current', None)
+        from project_watch.studio.analyze_job import PROTOCOL
+
+        filing_identity = (execution is None or execution.job.get('kind') != 'analyze'
+                           or (execution.read_checkpoint(PROTOCOL) or {}).get('progressive_events', False))
         groups, ambiguous = ev.plan_groups(new_items, self.store.recent_events(
-            project_id, days=ev.lookback_days(new_items), since=ev.earliest_window(new_items)))
-        if ambiguous and llm.ready:
+            project_id, days=ev.lookback_days(new_items), since=ev.earliest_window(new_items, filings=filing_identity)),
+            filings=filing_identity)
+        if reviewed_ids is not None:
+            # Leave provisional identities to the complete clustering pass. Early
+            # publication sends no extra request and only uses bound source text.
+            deferred = {item['id'] for item, _ in ambiguous}
+            groups = [group for group in groups if not any(item['id'] in deferred for item in group.items)]
+        elif ambiguous and llm.ready:
             confirmed = self.same_event_pairs(llm, ambiguous)
             redirected = {}
             for index in sorted(confirmed):
@@ -1940,9 +1965,13 @@ class Pipeline:
             ids = [i["id"] for i in group.items]
             if group.event_id:
                 lead = sorted(group.items, key=lambda i: ev.RANK.get(i.get("importance"), 2))[0]
+                publication = ev.summarise(group)
+                filing = ev.periodic_filing(lead['title']) if filing_identity else None
+                earlier = (publication['event_at'] if filing and all(
+                    ev.periodic_filing(title) == filing for title in group.titles) else None)
                 self.store.attach_to_event(group.event_id, ids, importance=lead.get("importance") or "routine",
                                            impact=lead.get("impact") or "", summary=lead.get("summary") or "",
-                                           execution=getattr(self._execution_state, 'current', None), split_event=ev.summarise(group))
+                                           execution=execution, split_event=publication, earlier_filing_date=earlier)
             else:
                 self.store.create_event(project_id, ev.summarise(group), ids)
 

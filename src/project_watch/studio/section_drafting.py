@@ -156,7 +156,7 @@ def _codes(points):
     return {ref for point in points for ref in point['refs']}
 
 
-def _send(execution, llm, requests, accept, *, failure_limit=None, after_wave=None):
+def _send(execution, llm, requests, accept, *, failure_limit=None, after_wave=None, before_wave=None):
     """Send unsaved requests the job's width at a time; return each key's value, FAILED or NOT_SENT.
 
     Each request keeps its own journal row, so an unknown one is never resent. While the job
@@ -199,6 +199,8 @@ def _send(execution, llm, requests, accept, *, failure_limit=None, after_wave=No
                 continue
             if failure_limit is not None and (failed >= failure_limit or refusals >= REFUSAL_LIMIT):
                 break
+            if before_wave is not None:
+                before_wave()
             wave = [(request, pool.submit(llm.json, request[1], request[2], max_tokens=request[4],
                                           repair_invalid=False)) for request in items]
             error = None
@@ -232,11 +234,33 @@ def _send(execution, llm, requests, accept, *, failure_limit=None, after_wave=No
     return {request[0]: results.get(request[0], NOT_SENT) for request in requests}
 
 
+POSITION_DRAFT = (
+    '\n本任务的竞争位置使用分项口径。position.for 只列本公司具名产品或项目的已发生里程碑；'
+    'position.against 只列产品用途、指标、单位、期间及验证条件相同的双方对照，没有则留空。'
+    '融资、上市或另一个产品的市场份额不能推出该产品的竞争位置。'
+    'position.verdict 用 unclear；竞品各自的可核实动态仍放入 signals 或 competition_signals。'
+)
+
+
+def _scoped_position(execution, targets):
+    return ('position' in targets
+            and (execution.read_checkpoint('analysis_review_sources_v1') or {}).get('version', 1) >= 6)
+
+
 def _extract(execution, llm, system, company, sources, context, targets, progress):
     from project_watch.studio.analyze_job import DRAFT_BATCH, LEGACY_BATCH, source_batches
+    from project_watch.studio.shared_public_facts import read
+
+    shared = read(execution, sources, targets, 'judgments')
+    if shared is not None:
+        covered = set(shared['judgments_covered'])
+        drafted = next((i for i, ref in enumerate(sources) if ref not in covered), len(sources))
+        return shared['judgment_points'], drafted, drafted < len(sources)
     limits = execution.read_checkpoint(DRAFT_BATCH) or LEGACY_BATCH
     batches = list(source_batches(sources, limits))
     prompt = EXTRACT_SYSTEM + _rules(system) + '\n' + _POINTS
+    if _scoped_position(execution, targets):
+        prompt += POSITION_DRAFT
     fields = {name: list(FIELDS[name]) for name in targets if name in FIELDS}
     requests = []
     for index, batch in enumerate(batches):
@@ -389,6 +413,8 @@ def _synthesize(execution, llm, system, company, targets, points, seed, sources,
                                              str(sources[code].get('title') or '')[:60]]))
              for code in sorted(allowed, key=lambda c: int(c[1:]) if c[1:].isdigit() else 0) if code in sources}
     candidates, note = _nested(points, targets), SYNTHESIS_NOTE
+    if _scoped_position(execution, targets):
+        note += POSITION_DRAFT
     if seed and (execution.read_checkpoint(MODE) or {}).get('version', 1) >= 2:
         note += KEEP_NOTE
         for name, fields in _published_points(seed, targets).items():

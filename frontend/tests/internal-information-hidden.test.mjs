@@ -12,12 +12,15 @@ test('hidden internal tabs redirect while public deep links remain usable',()=>{
  for(const t of INTERNAL_TABS)assert.equal(visibleProjectTab(t,'brief'),'brief');
  for(const t of ['brief','external','competition','chain','industry','overview','plan'])assert.equal(visibleProjectTab(t,'brief'),t);
 });
-test('navigation and both upload entry points use the same visibility policy',()=>{
+test('internal tabs and their project toolbar stay hidden while new projects can attach a file explicitly',()=>{
  const project=readFileSync(new URL('../src/pages/Project.tsx',import.meta.url),'utf8');
  assert.match(project,/VISIBLE_SECTIONS.map/);assert.match(project,/raw && VISIBLE_SECTIONS.some/);
  assert.match(project,/INTERNAL_INFORMATION_VISIBLE && <button className="btn project-upload"/);
  const create=readFileSync(new URL('../src/pages/NewProject.tsx',import.meta.url),'utf8');
- assert.match(create,/INTERNAL_INFORMATION_VISIBLE && <div\s+className=\{`dropzone/);
+ const form=readFileSync(new URL('../src/pages/ProjectEntryForm.tsx',import.meta.url),'utf8');
+ assert.match(create,/<ProjectEntryForm[^>]*files=\{files\}/);
+ assert.match(form,/onDrop=\{/);
+ assert.match(form,/type="file"[^>]*aria-label="选择文件"/);
 });
 test('public monitoring controls stay reachable on 监控范围 while internal pages are hidden',()=>{
  const project=readFileSync(new URL('../src/pages/Project.tsx',import.meta.url),'utf8');

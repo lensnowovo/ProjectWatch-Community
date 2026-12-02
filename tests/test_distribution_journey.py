@@ -11,6 +11,8 @@ from fastapi.testclient import TestClient
 SUPPORT = runpy.run_path(str(Path(__file__).with_name('distribution_journey_support.py')))
 make_app = SUPPORT['make_app']
 configure = SUPPORT['configure']
+create_named_project = SUPPORT['create_named_project']
+run_initial_round = SUPPORT['run_initial_round']
 run_name_journey = SUPPORT['run_name_journey']
 MODEL_KEY, SEARCH_KEY = SUPPORT['MODEL_KEY'], SUPPORT['SEARCH_KEY']
 
@@ -107,9 +109,10 @@ def test_name_entry_to_first_round_results_without_commercial_sources(journey, c
 def test_all_search_failures_keep_visible_non_success_progress(journey, failure):
     client, app, transport = journey
     configure(client)
+    pid = create_named_project(client)
     transport.search_failure = failure
     transport.news_failure = failure
-    _pid, detail = run_name_journey(client, app)
+    detail = run_initial_round(client, app, pid)
     assert detail['monitoring_progress']['state'] in ('failed', 'partial')
     assert '暂无动态' not in detail['monitoring_progress']['empty_text']
     assert '未见重要变化' not in detail['monitoring_progress']['empty_text']
@@ -126,9 +129,10 @@ def _collected(app, pid):
 def test_quota_exhaustion_is_a_partial_round_with_the_failed_source_named(journey):
     client, app, transport = journey
     configure(client)
+    pid = create_named_project(client)
     transport.search_failure = 'quota'
     transport.news_failure = 'quota'
-    pid, detail = run_name_journey(client, app)
+    detail = run_initial_round(client, app, pid)
     # Open-data sources still collected; search is named as not collected, not a blank result.
     assert detail['monitoring_progress']['state'] == 'partial'
     result = _collected(app, pid)
@@ -138,9 +142,10 @@ def test_quota_exhaustion_is_a_partial_round_with_the_failed_source_named(journe
 def test_network_failure_updates_source_health(journey):
     client, app, transport = journey
     configure(client)
+    pid = create_named_project(client)
     transport.search_failure = 'offline'
     transport.news_failure = 'offline'
-    pid, detail = run_name_journey(client, app)
+    detail = run_initial_round(client, app, pid)
     assert detail['monitoring_progress']['state'] == 'partial', detail['monitoring_progress']
     assert {r['reason'] for r in _collected(app, pid)['not_collected'] if r['source'] == 'search'} == {'connection_failed'}
     health = app.state.studio_pipeline.health.read(detail['project']['id'])

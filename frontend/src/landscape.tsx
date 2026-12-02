@@ -1,7 +1,7 @@
 import { motion } from "motion/react";
 import { ChartHint } from "./chartHint";
 import { useState, type ReactNode } from "react";
-import { PositionJudgment } from "./judgment";
+import { scopedPeerLabel, PositionJudgment } from "./judgment";
 import { ExternalNews, unmatchedReports, useExternalNews } from "./ExternalNews";
 import { api, type Category, type BriefEntry, type Item, type Landscape, type ProjectDetail, type RegistryOverlap, type ScopedRelationship } from "./api";
 import { ItemList } from "./items";
@@ -14,7 +14,8 @@ import { Empty, ErrorNote, EvidenceLinks, byNewest, errorMessage, relTime, useAs
 import { insightRevision, jobWorkState, monitoringRevision, WORK_LABEL } from "./workState";
 import { companyName, competitionIdentity } from "./peerNames";
 import { Block, Figure, Reference, Skeleton, VerdictBand } from "./frame";
-import { useStagedRead, WorkIndicator } from "./Operational";
+import { WorkIndicator } from "./Operational";
+import { externalCollection } from "./externalCollection";
 import { inNewsWindow, newsDate, newsImportance, newsSummary } from './newsFacts';
 
 // ------------------------------------------------------------------ 公司动态
@@ -40,25 +41,28 @@ export function NewsView({ detail, financing }: { detail: ProjectDetail; financi
   const projectId = detail.project.id;
   const revision = monitoringRevision(detail);
   const monitor = useAsync(() => api.monitor(projectId), [projectId, revision]);
-  const { data, loading, error, reload, setData } = useAsync(
-    () => (watch ? api.watchEvents(watch)
-      : api.feed({ project_id: projectId, category: "company", importance: major ? "major" : undefined, limit: 200 })),
-    [projectId, major, watch],
-  );
-  const staged = useStagedRead(`${projectId}:${major}:${watch}`, () => watch ? api.watchEvents(watch)
-    : api.feed({ project_id: projectId, category: "company", importance: major ? "major" : undefined, limit: 200 }),
-    next => next.some(item => !(data ?? []).some(old => old.id === item.id)), !!data);
-  const added = staged.pending?.filter(item => !(data ?? []).some(old => old.id === item.id)).length ?? 0;
-  const own = (watch ? data ?? [] : (data ?? []).filter((i) => i.category === "company")).slice().sort(byNewest);
+  const feed = useAsync(() => api.feed({ project_id: projectId, category: "company", limit: 200 }), [projectId, revision]);
+  const filterKey = watch ? `watch:${watch}` : major ? "major" : "";
+  const filtered = useAsync(async () => filterKey ? { key: filterKey, items: watch ? await api.watchEvents(watch)
+    : await api.feed({ project_id: projectId, category: "company", importance: "major", limit: 200 }) } : null,
+    [projectId, filterKey, revision]);
+  const { loading, error, reload } = filterKey ? filtered : feed;
+  const allOwn = (feed.data ?? []).filter(i => i.category === "company");
+  const data = filterKey ? (filtered.data?.key === filterKey ? filtered.data.items : null) : feed.data;
+  const own = (filterKey ? (data ?? []).filter(i => watch || newsImportance(i) === "major") : allOwn).slice().sort(byNewest);
   const outlook = detail.brief?.outlook;
   const stale = detail.brief?.dependency?.status === "stale";
   const hasOutlook = !stale && !!outlook && ["opportunities", "threats", "verify"].some((k) => (outlook as Record<string, BriefEntry[] | undefined>)[k]?.length);
-  const update = (changed: Item) =>
-    setData((items) => (items ?? []).map((i) => (i.id === changed.id ? changed : i)).filter((i) => i.status !== "dismissed"));
+  const update = (changed: Item) => {
+    const revise = (items: Item[]) => items.map(i => i.id === changed.id ? changed : i).filter(i => i.status !== "dismissed");
+    feed.setData(items => items && revise(items));
+    filtered.setData(value => value && { ...value, items: revise(value.items) });
+  };
   const watchpoints = monitor.data?.watchpoints ?? [];
   const activeWatch = watchpoints.find((w) => w.id === watch);
-  const {recent: month, major: majors, notable, pending, undated, recentPending} = newsSummary(own);
+  const {recent: month, major: majors, notable, pending, undated, recentPending} = newsSummary(allOwn);
   const [limit, setLimit] = useState(12);
+  const collection = externalCollection(detail);
 
   if (error && !data) return <div className="tab-frame news-view">
     <VerdictBand eyebrow="公司进展" title="暂时无法读取公司动态" />
@@ -68,20 +72,18 @@ export function NewsView({ detail, financing }: { detail: ProjectDetail; financi
 
   return (
     <div className="tab-frame news-view">
-      <VerdictBand eyebrow="公司进展" meta={detail.brief ? `${detail.brief.origin?.producer ?? "AI"} 整理 · ${relTime(detail.brief.updated_at)}` : "等待首次检索"}
-        title={loading && !data ? "正在读取公司动态…" : !month.length ? (undated ? `已收录 ${own.length} 条公司动态，日期待确认` : "近 30 天暂无已收录动态") : recentPending ? `近 30 天已收录 ${month.length} 条公司动态，${recentPending} 条待评级` : `近 30 天 ${majors} 条重大、${notable} 条值得关注的公司动态`}
+      <VerdictBand eyebrow="公司进展" meta={detail.brief ? `${detail.brief.origin?.producer ?? "AI"} 整理 · ${relTime(detail.brief.updated_at)}` : undefined}
+        title={feed.loading && !feed.data ? "正在读取公司动态…" : !allOwn.length && collection.active ? collection.label : !month.length ? (undated ? `已收录 ${allOwn.length} 条公司动态，日期待确认` : "近 30 天暂无已收录动态") : recentPending ? `近 30 天已收录 ${month.length} 条公司动态，${recentPending} 条待评级` : `近 30 天 ${majors} 条重大、${notable} 条值得关注的公司动态`}
         figures={<>
           <Figure label="重大" value={!month.length && undated || month.length === recentPending && recentPending ? '—' : majors} unit="条" note="近 30 天 · 已评级" tone={majors ? "loss" : undefined} />
           <Figure label="值得关注" value={!month.length && undated || month.length === recentPending && recentPending ? '—' : notable} unit="条" note="近 30 天 · 已评级" />
           <Figure label="公司动态" value={detail.counts.company ?? 0} unit="条" note="已收录 · 同一事件合并" />
-          <Figure label="来源" value={new Set(own.map((i) => i.source)).size} unit="家" note="同一稿件转载合并" />
+          <Figure label="来源" value={new Set(allOwn.map((i) => i.source)).size} unit="家" note="同一稿件转载合并" />
         </>} />
 
-      <NewsStats items={own} counts={detail.counts} />
+      <NewsStats items={allOwn} counts={detail.counts} />
       {(pending > 0 || undated > 0) && <p className="muted small">{[pending ? `${pending} 条待评级` : '', undated ? `${undated} 条日期待确认，未计入时间统计` : ''].filter(Boolean).join(' · ')}</p>}
       {!!error && <p role="alert" className="muted small">公司动态读取失败，已读取的内容保留。 <button className="link" onClick={reload}>重新读取</button></p>}
-      {staged.failed && <p className="muted small">暂时无法检查更新，当前动态保留。</p>}
-      {added > 0 && <button className="link op-new" onClick={() => { setData(staged.pending); staged.clear(); }}>新增 {added} 条 · 点击查看</button>}
       <Commitments projectId={projectId} revision={revision} progress={detail.monitoring_progress} />
       {detail.capabilities?.insight_projections === true && <RedFlags projectId={projectId} revision={revision} progress={detail.monitoring_progress} />}
 
@@ -471,7 +473,8 @@ export function CompetitionView({ detail, onReload, financing, race, expandAll =
   const leadViews = views.filter(v => v.empty);
 
   const position = deep.data?.record?.analysis.position;
-  const positionLabel = position ? deep.data?.labels?.position?.[position.verdict] : undefined;
+  const peerScope = position ? scopedPeerLabel(position.reason_codes, position.against?.length) : undefined;
+  const positionLabel = peerScope ?? (position ? deep.data?.labels?.position?.[position.verdict] : undefined);
   const confirmed = views.filter((v) => v.selected).length;
   const recent = reports.filter((m) => m.date && Date.now() - Date.parse(m.date) < 30 * 86400_000).length;
   const summaryOf = (v: (typeof views)[number]) => v.cells[0]?.[1].text || v.refs[0]?.quote || v.peerFacts[0]?.value
@@ -482,7 +485,7 @@ export function CompetitionView({ detail, onReload, financing, race, expandAll =
       <VerdictBand eyebrow={<>竞争对手{positionLabel && <span className={`rj-verdict small-verdict ${["leading", "ahead"].includes(position!.verdict) ? "up" : ["behind", "lagging"].includes(position!.verdict) ? "down" : ""}`}>{positionLabel}</span>}</>}
         meta={<button className="link small" disabled={saving || !detail.model_ready || !detail.project.activated || detail.jobs.some((j) => j.kind === "competition" && (j.status === "queued" || j.status === "running"))}
           title="按当前竞对范围更新公开资料，调用记录与费用照常保留" onClick={research}>更新竞对资料 ↻</button>}
-        title={position?.summary || "同一需求下的对手、所处阶段与最近动作"}
+        title={(!peerScope && position?.summary) || "同一需求下的对手、所处阶段与最近动作"}
         figures={<>
           <Figure label="跟踪的对手" value={peers.size} unit="家" note={leadViews.length ? `另有 ${leadViews.length} 家待确认线索` : "含已确认与资料整理"} />
           <Figure label="已确认" value={confirmed} unit="家" note="你确认跟踪的" />

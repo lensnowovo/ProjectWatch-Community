@@ -4,12 +4,12 @@ import { PositionLine } from "./race";
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Block, Columns, Figure, Reference, Skeleton } from "./frame";
-import { PageSummary } from "./pageSummary";
+import { PageSummary, selectSummary } from "./pageSummary";
 import { api, type Item, type KeyNumbers, type ProjectDetail, type PublicFact, type Ref } from "./api";
 import { periodLabel } from "./metrics";
 import { Reveal } from "./motion";
 import { EvidenceGaps } from "./judgment";
-import { QuestionAnalysis } from "./questionAnalysis";
+import { QuestionAnalysis, selectCompanyProgress } from "./questionAnalysis";
 import { EventContextDrawer } from "./eventContext";
 import MonitoringDetails from "./MonitoringDetails";
 import { insightRevision, monitoringRevision } from "./workState";
@@ -455,7 +455,8 @@ export function CurrentBrief({ detail, goto, onReload, aside }: {
   detail: ProjectDetail; goto: (tab: Tab) => void; onReload: () => void; aside?: ReactNode;
 }) {
   const { project, brief } = detail;
-  const feed = useAsync(() => api.feed({ project_id: project.id, days: 60, limit: 80 }), [project.id, monitoringRevision(detail)]);
+  const feedLimit = 80;
+  const feed = useAsync(() => api.feed({ project_id: project.id, days: 60, limit: feedLimit }), [project.id, monitoringRevision(detail)]);
   const deep = useAsync(() => api.insight(project.id), [project.id, insightRevision(detail)]);
   const changes = collectChanges(detail, feed.data ?? []);
   const missingOCR = detail.documents.filter((d) => d.status === "needs_ocr" || d.status === "failed");
@@ -472,7 +473,7 @@ export function CurrentBrief({ detail, goto, onReload, aside }: {
       </div>
       {brief?.dependency?.status === "stale" && <p className="muted small">资料或关系已更正，此版待更新。</p>}
       <PageSummary detail={detail} subject="brief" fallback={brief?.summary?.trim() && brief.dependency?.status !== "stale"
-        ? {text:brief.summary, refs:[], date:brief.updated_at} : undefined} />
+        ? {text:brief.summary, refs:brief.summary_refs ?? [], date:brief.updated_at} : undefined} />
 
       {INTERNAL_INFORMATION_VISIBLE && missingOCR.length > 0 && (
         <div className="overview-attention">
@@ -485,6 +486,9 @@ export function CurrentBrief({ detail, goto, onReload, aside }: {
         ? <div className="rj-tiles qa-tiles">{[1, 2, 3, 4, 5].map((n) => <div key={n} className="rj-tile empty"><Skeleton lines={2} /></div>)}</div>
         : <QuestionAnalysis detail={detail} view={deep.data ?? null} error={deep.error} goto={goto}
           onStart={() => api.refresh(project.id, "insight").then(() => deep.reload(), () => deep.reload())}
+          companyProgress={selectCompanyProgress(feed.data ?? [], project.id,
+            feed.error ? "unavailable" : feed.loading || !feed.data ? "loading" : "ready",
+            !!feed.data && feed.data.length < feedLimit, selectSummary(detail, "external"))}
           changes={<><TopChanges changes={changes} loading={feed.loading && !feed.data} projectId={project.id}
             projectName={project.short_name || project.name} /><ErrorNote error={feed.error} /></>} />}
 

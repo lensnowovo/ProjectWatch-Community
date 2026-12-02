@@ -20,10 +20,10 @@ def _as_item(row) -> dict:
             'published_at': row['event_at'], 'collected_at': row['created_at']}
 
 
-def plan(rows: list, confirm=None) -> list[list[str]]:
+def plan(rows: list, confirm=None, *, filings=True) -> list[list[str]]:
     """Groups of event ids (two or more) that are one event, earliest first."""
     items = [_as_item(r) for r in rows]
-    groups, ambiguous = ev.plan_groups(items, [])
+    groups, ambiguous = ev.plan_groups(items, [], filings=filings)
     if ambiguous and confirm is not None:
         redirected = {}
         confirmed = confirm(ambiguous)
@@ -47,6 +47,10 @@ def plan(rows: list, confirm=None) -> list[list[str]]:
 def fold(pipeline, execution, project_id: str, llm) -> int:
     """Merge duplicate events once per project; returns how many events were folded away."""
     store = pipeline.store
+    from project_watch.studio.analyze_job import PROTOCOL
+
+    filings = (execution.job.get('kind') != 'analyze'
+               or (execution.read_checkpoint(PROTOCOL) or {}).get('progressive_events', False))
     key = KEY.format(project_id)
     if store.get_state(key):
         return 0
@@ -66,9 +70,13 @@ def fold(pipeline, execution, project_id: str, llm) -> int:
         return confirmed
     by_id = {r['id']: r for r in rows}
     folded = 0
-    for ids in plan(rows, confirm=confirm):
+    for ids in plan(rows, confirm=confirm, filings=filings):
         # The lead keeps its title and grade: the highest importance, then the earliest stored.
-        target = min(ids, key=lambda i: (ev.RANK.get(by_id[i]['importance'], 2), by_id[i]['created_at']))
+        if filings and len({ev.periodic_filing(by_id[i]['title']) for i in ids} - {None}) == 1 and all(
+                ev.periodic_filing(by_id[i]['title']) and by_id[i]['event_at'] for i in ids):
+            target = min(ids, key=lambda i: (by_id[i]['event_at'], ev.RANK.get(by_id[i]['importance'], 2)))
+        else:
+            target = min(ids, key=lambda i: (ev.RANK.get(by_id[i]['importance'], 2), by_id[i]['created_at']))
         # Each receipt is bounded to 20 events, but no members are discarded.
         sources = [i for i in ids if i != target]
         for offset in range(0, len(sources), 19):

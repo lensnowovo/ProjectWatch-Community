@@ -158,6 +158,8 @@ def start_page(app) -> str:
     if app.state.studio_store.list_projects():
         return ''
     settings = app.state.studio_pipeline.settings_store.load()
+    if settings.project_mode == 'hybrid':
+        return 'new'
     if settings.preferred_mode == 'agent':
         return 'agents'
     return '' if settings.model.ready and settings.search.ready_providers() else 'setup'

@@ -186,6 +186,8 @@ def _wire(system, payload):
     if payload.get('phase') == 'consistency':
         aliases.payload.pop('evidence_spans', None)  # No quote responses in this phase; originals remain.
     prompt = system + (review.SPAN_GUIDANCE if payload.get('phase') != 'consistency' else '')
+    if aliases.payload.get('bound_evidence') and payload.get('purpose') != 'public_record_admission':
+        prompt += review.BOUND_SUPPORT
     return aliases, prompt, json.dumps(aliases.payload, ensure_ascii=False)
 
 

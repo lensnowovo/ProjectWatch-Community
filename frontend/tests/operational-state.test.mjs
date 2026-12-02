@@ -244,3 +244,13 @@ test('task actions do not expose validation enums in API errors', async (t) => {
   }), {status:422}));
   await assert.rejects(api.refresh('synthetic','external'), /请检查填写的信息，修改后再提交。/);
 });
+
+test('publishing a section refreshes judgment during the same running job', () => {
+  const { insightRevision } = load('../src/workState.ts');
+  const before = {project:{}, jobs:[{id:'analysis',kind:'analyze',status:'running',runtime:{progress_at:'t0'}}],
+    dossier_saved:{judgment:{revision:'empty'}}};
+  const published = {...before,dossier_saved:{judgment:{revision:'position-v1'}}};
+  assert.notEqual(insightRevision(before),insightRevision(published));
+  const receipt = {...published,jobs:[{...before.jobs[0],runtime:{progress_at:'t1'}}]};
+  assert.notEqual(insightRevision(published),insightRevision(receipt));
+});

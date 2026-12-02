@@ -201,6 +201,19 @@ class AgentClient:
     def submit_results(self, results: dict) -> dict:
         return self._request('POST', self._project_path + '/results', results)
 
+    def submit_batch(self, results: dict) -> dict:
+        return self._request('POST', self._project_path + '/results/draft', results)
+
+    def round_context(self) -> dict:
+        scope = self.monitoring_scope()
+        context = self._request('GET', self._project_path + '/results/context')
+        news = context['news']
+        return {'config_version': scope['config_version'], 'scope_version': scope['scope_version'],
+                'project': {k: scope.get(k) for k in ('name', 'legal_name', 'short_name', 'status')},
+                'scope': [{k: w[k] for k in ('id','text','queries','axis','status','relation_target') if w.get(k)}
+                          for w in scope['items'] if w.get('visibility') == 'public' and w.get('status') != 'retired'],
+                'latest_event_at': news[0]['event_at'] if news else None, 'recent_news': news}
+
     def result_history(self) -> dict:
         return self._request('GET', self._project_path + '/results')
 
@@ -521,6 +534,28 @@ def build_studio_mcp_server(client: AgentClient):
         Never submit vendor records as public news. Human notes remain untouched.
         """
         return invoke(client.submit_results, results.model_dump(mode='json'))
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    def monitoring_round_context() -> dict[str, object]:
+        """Read config and scope versions, active queries and recent event identities in one compact call."""
+        return invoke(client.round_context)
+
+    @server.tool()
+    def submit_monitoring_batch(results: dict[str, object]) -> dict[str, object]:
+        """Write cited public outputs in independent batches. Returns saved and compact rejected field paths.
+
+        Envelope: expected_version (integer), idempotency_key (stable string), producer (string), sources (list).
+        Source example: {id:"S1",kind:"public",title:"公告",url:"https://...",published_at:"YYYY-MM-DD",read_scope:"partial",text:"原文"}.
+        A fact is {text:"一句话",refs:["S1"]}. A news row is {key:"stable",title:"标题",summary:"事实",impact:"意义",
+        category:"company",importance:"major",event_at:"YYYY-MM-DD",refs:["S1"]}; chain is a supported category.
+        Write news first, then optional company, brief, deep, pages and relations, with only the sources each batch uses.
+        brief={headline:"结论",summary:{text:"结论和意义",refs:["S1"]}}; process goes in research_notes (string).
+        pages={external:{sentences:[{text:"进展与意义",refs:["S1"]}],details:[]}}.
+        relations=[{target:"对象名",role:"customer",basis:{text:"带出处的关系依据",refs:["S1"]}}].
+        deep uses the same positions and cited-claim contract as submit_monitoring_results. Keep a known receipt;
+        submit only rejected entries with a new stable batch key after a confirmed partial save. Never repeat unknown writes.
+        """
+        return invoke(client.submit_batch, results)
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def monitoring_result_history() -> dict[str, object]:

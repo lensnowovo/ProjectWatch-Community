@@ -143,6 +143,7 @@ class NotifyConfig:
 @dataclass
 class StudioSettings:
     preferred_mode: str = "api"
+    prefer_agent_analysis: bool = False
     model: ModelConfig = field(default_factory=ModelConfig)
     model_profiles: dict[str, ModelConfig] = field(default_factory=dict)
     active_model_profile: str = 'default'
@@ -155,10 +156,16 @@ class StudioSettings:
     collection_overlap_days: int = 7
     collection_baseline_days: int = 30
 
+    @property
+    def project_mode(self) -> str:
+        # Older builds can still read a mixed-mode home's settings as Agent.
+        return "hybrid" if self.preferred_mode == "agent" and self.prefer_agent_analysis else self.preferred_mode
+
 
 def research_binding_settings(settings: StudioSettings) -> dict:
     """Keep default-only additions compatible with existing DSH checkpoints."""
     value = asdict(settings)
+    value.pop("prefer_agent_analysis")
     for name, default in (("collection_overlap_days", 7), ("collection_baseline_days", 30)):
         if value[name] == default:
             value.pop(name)
@@ -215,7 +222,7 @@ class SettingsUnavailable(RuntimeError):
     """A private settings file must never silently become an empty configuration."""
 
 
-def _validate_structure(raw: dict) -> None:
+def _validate_structure(raw: dict, *, allowed_modes=("api", "agent")) -> None:
     """Validate known JSON fields without coercion or echoing submitted values.
 
     Ignore unknown legacy/presentation fields, as the previous settings API did.
@@ -260,10 +267,10 @@ def _validate_structure(raw: dict) -> None:
                 valid = type(actual) is type(expected)
             if not valid:
                 raise ValueError("配置字段类型不正确")
-    for name in ("proxy_url", "refresh_hours", "preferred_mode"):
+    for name in ("proxy_url", "refresh_hours", "preferred_mode", "prefer_agent_analysis"):
         if name in raw and type(raw[name]) is not type(getattr(defaults, name)):
             raise ValueError("配置字段类型不正确")
-    if raw.get('preferred_mode', 'api') not in ('api', 'agent'):
+    if raw.get('preferred_mode', 'api') not in allowed_modes:
         raise ValueError('不支持的运行模式')
     for name, minimum, maximum in (("collection_overlap_days", 0, 90), ("collection_baseline_days", 1, 365)):
         if name in raw and (type(raw[name]) is not int or not minimum <= raw[name] <= maximum):
@@ -314,6 +321,7 @@ class SettingsStore:
 
         settings = StudioSettings(
             preferred_mode=raw.get('preferred_mode', 'api'),
+            prefer_agent_analysis=raw.get('prefer_agent_analysis', False),
             model=pick(ModelConfig, raw.get("model")),
             model_profiles={k: pick(ModelConfig, v) for k, v in raw.get('model_profiles', {}).items()},
             active_model_profile=raw.get('active_model_profile', 'default'),
@@ -356,7 +364,7 @@ class SettingsStore:
     def update(self, patch: dict) -> StudioSettings:
         """Apply a partial update. Empty secret fields keep the stored secret."""
         with self._lock:
-            _validate_structure(patch)
+            _validate_structure(patch, allowed_modes=("api", "agent", "hybrid"))
             current = self._load()
             if 'model_profiles' in patch:
                 raise ValueError('请通过当前模型配置保存，不直接替换配置列表')
@@ -374,7 +382,8 @@ class SettingsStore:
                     raise ValueError('模型配置不存在')
                 current.active_model_profile = selected
             if 'preferred_mode' in patch:
-                current.preferred_mode = patch['preferred_mode']
+                current.prefer_agent_analysis = patch['preferred_mode'] == 'hybrid'
+                current.preferred_mode = 'agent' if current.prefer_agent_analysis else patch['preferred_mode']
             model = patch.get("model")
             if model is not None:
                 previous_endpoint = (current.model.protocol, current.model.base_url.rstrip("/"))
@@ -574,7 +583,7 @@ class SettingsStore:
                 "daily_limit": settings.commercial.daily_limit,
                 "model_use": settings.commercial.model_use,
             },
-            "preferred_mode": settings.preferred_mode,
+            "preferred_mode": settings.project_mode,
             "proxy_url": settings.proxy_url,
             "refresh_hours": settings.refresh_hours,
             "collection_overlap_days": settings.collection_overlap_days,

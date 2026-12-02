@@ -1,0 +1,216 @@
+"""Owner-approved model analysis of a completed Codex collection, with no collection lane."""
+
+import json
+from contextlib import closing
+from urllib.parse import urlsplit
+
+from project_watch.studio.materials import model_binding
+from project_watch.studio.monitoring_contracts import EvidenceInput, EvidencePart
+from project_watch.studio.provenance import provenance
+from project_watch.studio.settings import MODEL_PROTOCOLS, SettingsUnavailable
+from project_watch.studio.store import digest, now
+
+PREFIX = 'agent-analysis:'
+INPUT = 'agent-analysis-input-v1'
+PEER_PROTOCOL = 5
+PEER_PROTOCOLS = (1, 2, 3, 4, PEER_PROTOCOL)
+PAGES = {
+    'company': ('brief', 'overview', 'external'),
+    'competitor': ('competition',),
+    'chain': ('brief', 'chain'),
+    'industry': ('brief', 'industry'),
+    'policy': ('brief', 'policy', 'industry'),
+    'paper': ('technology',),
+    'patent': ('technology',),
+    'trial': ('technology',),
+}
+
+
+def is_job(job):
+    return job.get('kind') == 'analyze' and (job.get('input_version') or '').startswith(PREFIX)
+
+
+def approved_binding(model):
+    if not model.ready or model.protocol not in MODEL_PROTOCOLS:
+        return ''
+    try:
+        endpoint = urlsplit(model.base_url)
+    except ValueError:
+        return ''
+    if endpoint.scheme != 'https' or not endpoint.hostname or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
+        return ''
+    return model_binding(model)
+
+
+def require_current_model(settings_store, binding):
+    from project_watch.studio.dispatch import NotSent
+
+    try:
+        current = approved_binding(settings_store.load().model)
+    except SettingsUnavailable:
+        current = ''
+    if current != binding:
+        raise NotSent('model_binding_changed')
+
+
+def owner_binding(db, pid):
+    row = db.execute('SELECT value FROM studio_state WHERE key=?', ('agent_auto:' + pid,)).fetchone()
+    return (json.loads(row[0]).get('analysis_binding') or '') if row else ''
+
+
+def allowed(db, job):
+    pid = job['project_id']
+    row = db.execute(
+        'SELECT p.execution_mode,p.status,p.consent_at,c.data FROM studio_projects p '
+        'LEFT JOIN studio_job_checkpoints c ON c.job_id=? AND c.stage=? WHERE p.project_id=?',
+        (job['id'], INPUT, pid),
+    ).fetchone()
+    return bool(row and row['execution_mode'] == 'agent' and row['status'] != 'removed' and row['consent_at']
+                and row['data'] and json.loads(row['data'])['binding'] == owner_binding(db, pid))
+
+
+def dispatch_allowed(db, job):
+    from project_watch.studio import material_snapshot
+
+    if not allowed(db, job):
+        return False
+    pid = job['project_id']
+    snapshot = material_snapshot._existing(db, pid, material_snapshot.KEY + ':' + job['id'])
+    if snapshot is None:
+        return False
+    try:
+        for material in snapshot['materials']:
+            material_snapshot._permitted(db, pid, material['evidence_version_id'])
+    except material_snapshot.NotPermitted:
+        return False
+    return True
+
+
+def register_excerpt(store, db, project_id, item_id, source, website):
+    """Agent-reported excerpts retain partial provenance. The existing verifier checks claims against them."""
+    body = source['text']
+    prior = db.execute("SELECT v.id FROM studio_item_evidence e JOIN studio_evidence_versions v ON v.id=e.evidence_version_id "
+                       "WHERE e.item_id=? AND v.extraction_version='agent-public-excerpt-v1'", (item_id,)).fetchone()
+    if not body.strip() or source['read_scope'] == 'summary':
+        if prior:
+            store.evidence.dependencies.withdraw(project_id, prior[0], 'Agent source no longer has an original excerpt',
+                                                 actor='agent-result', db=db)
+        return None
+    record = store.evidence.save(EvidenceInput(
+        project_id=project_id, source_key='item:' + item_id, extraction_version='agent-public-excerpt-v1',
+        source_type='public_page', visibility='public', read_scope='partial',
+        source_metadata={key: source[key] for key in ('title', 'url', 'published_at')},
+        **provenance(source['url'], body, company_website=website or ''),
+        parts=[EvidencePart(locator_kind='stored_text', locator='Agent public excerpt', text=body)],
+    ), db=db)
+    db.execute("INSERT INTO studio_item_evidence VALUES (?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
+               "evidence_version_id=excluded.evidence_version_id,basis=excluded.basis,read_status=excluded.read_status,"
+               "updated_at=excluded.updated_at",
+               (item_id, project_id, record['id'], 'own_text', 'agent_excerpt', now()))
+    return record['id'] if prior is None or prior[0] != record['id'] else None
+
+
+def targets(categories):
+    from project_watch.studio.analyze_job import AFFECTS
+    from project_watch.studio.section_analysis import SECTIONS
+
+    categories = set(categories)
+    pages = sorted({p for category in categories for p in PAGES[category]})
+    affected = {s for category in categories for s in AFFECTS[category]}
+    sections = [s for s in SECTIONS if s in affected and s != 'operations']
+    return pages, sections
+
+
+def schedule(store, db, run_id, receipts, binding):
+    """Admit only evidence from this successful run's persisted public write receipts."""
+    run = db.execute('SELECT project_id,started_at,status FROM studio_agent_runs WHERE id=?', (run_id,)).fetchone()
+    if not run or not run['started_at'] or run['status'] != 'done' or owner_binding(db, run['project_id']) != binding:
+        return None
+    pid = run['project_id']
+    from project_watch.studio import material_snapshot
+
+    evidence, categories = set(), set()
+    for receipt in receipts:
+        op = db.execute('SELECT receipt,created_at FROM studio_operations WHERE operation_id=? AND project_id=?',
+                        (receipt.get('operation_id'), pid)).fetchone()
+        if not op or op['created_at'] < run['started_at']:
+            continue
+        batch = json.loads(op['receipt']).get('batch_id')
+        if not batch or batch != receipt.get('batch_id'):
+            continue
+        row = db.execute('SELECT value FROM studio_state WHERE key=?', (f'agent_result_batch:{pid}:{batch}',)).fetchone()
+        if not row:
+            continue
+        result = json.loads(row[0])
+        if result['visibility'] != 'public':
+            continue
+        for eid, category in result.get('model_evidence', ()):
+            head = db.execute('SELECT 1 FROM studio_evidence_heads WHERE project_id=? AND evidence_version_id=?',
+                              (pid, eid)).fetchone()
+            if head:
+                try:
+                    material_snapshot._permitted(db, pid, eid)
+                except material_snapshot.NotPermitted:
+                    continue
+                evidence.add(eid)
+                categories.add(category)
+    if not evidence:
+        return None
+    pages, sections = targets(categories)
+    scoped_peer = pages == ['competition'] and sections == ['position']
+    job = store.enqueue(pid, 'analyze', input_version=PREFIX + run_id, db=db, once_per_input=True)
+    if job.get('input_version') != PREFIX + run_id:
+        return None
+    db.execute('INSERT OR IGNORE INTO studio_job_checkpoints VALUES (?,?,?)',
+               (job['id'], INPUT, json.dumps({'binding': binding, 'evidence': sorted(evidence),
+                                             'pages': pages, 'sections': sections,
+                                             **({'peer_editorial': PEER_PROTOCOL} if scoped_peer else {})})))
+    return job['id']
+
+
+def run(pipeline, execution):
+    from project_watch.studio import (
+        analyze_job,
+        material_snapshot,
+        page_summaries,
+        shared_public_facts,
+    )
+    from project_watch.studio.step_outcomes import attempt
+
+    plan = execution.read_checkpoint(INPUT)
+    with closing(execution.store._connect()) as db:
+        if not allowed(db, execution.job):
+            return {'status': 'partial', 'reason': 'model_permission_changed', 'published': [], 'pages': []}
+    settings = pipeline.settings_store.load()
+    if approved_binding(settings.model) != plan['binding']:
+        return {'status': 'partial', 'reason': 'model_binding_changed', 'published': [], 'pages': []}
+    _, _, llm, _ = pipeline.tools(settings, execution=execution)
+    pid = execution.job['project_id']
+    snapshot = material_snapshot.capture(execution, version_ids=plan['evidence'])
+    context = material_snapshot.read(execution.store, pid, snapshot['id'])
+    if not context['materials']:
+        return {'status': 'partial', 'reason': 'no_permitted_excerpts', 'published': [], 'pages': []}
+    with execution.call_scope({'model'}, admission=lambda: require_current_model(pipeline.settings_store, plan['binding'])):
+        if pipeline.insight_generator is None:
+            return {'status': 'partial', 'reason': 'insight_generator_missing', 'published': [], 'pages': []}
+        shared_public_facts.prepare(pipeline, execution, llm, context, targets=(plan['pages'], plan['sections']))
+        if execution.read_checkpoint(shared_public_facts.RESULT) is None:
+            return {'status': 'partial', 'reason': 'no_shared_facts', 'published': [], 'pages': []}
+        if (plan.get('peer_editorial') in PEER_PROTOCOLS
+                and plan['pages'] == ['competition'] and plan['sections'] == ['position']):
+            from project_watch.studio import peer_editorial
+
+            _, result = attempt(execution, 'peer_editorial', lambda: peer_editorial.run(
+                pipeline, execution, llm, context, plan['binding'], version=plan['peer_editorial']))
+            return {**(result or {'status': 'partial', 'pages': [], 'published': []}),
+                    'finished_at': now(), 'snapshot_id': snapshot['id']}
+        _, pages = attempt(execution, 'agent_pages', lambda: page_summaries.run(
+            pipeline, execution, targets=plan['pages'], shared_context=context, shared_llm=llm))
+        _, sections = attempt(execution, 'agent_sections', lambda: analyze_job.sections(
+            pipeline, execution, llm, context, affected=set(plan['sections']), strict_targets=True))
+    pages, sections = pages or {}, sections or {}
+    published_pages, published_sections = pages.get('published', []), sections.get('published', [])
+    return {'status': 'complete' if set(published_pages) == set(plan['pages'])
+            and set(published_sections) == set(plan['sections']) else 'partial',
+            'finished_at': now(), 'snapshot_id': snapshot['id'], 'pages': published_pages,
+            'published': published_sections, 'fingerprint': digest([published_pages, published_sections])}

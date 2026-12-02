@@ -12,6 +12,18 @@ from project_watch.studio.store import digest, now
 SECTIONS = ('position', 'technology', 'industry', 'operations', 'chain')
 PREFIX = 'snapshot-section:'
 UNKNOWN_ERRORS = frozenset({'request_outcome_unknown', 'model_timeout', 'unknown_not_resent', 'request_in_flight'})
+POSITION_SUPPORT = """\nposition_company 是正在跟踪的公司。为 position.for.N.text 返回 company_milestone 布尔值。
+只在原文直接证明该公司某个具名产品或项目已达到具体节点时填 true，例如公开演示、注册获批、具体项目交付。
+融资、上市、行业规模、别的产品的市场份额或其他公司的成果，不能作为本产品的阶段依据。
+为 position.against.N.text 返回 like_for_like 布尔值。只在原文直接覆盖双方，且产品用途、指标、单位、
+期间和验证条件相同时填 true；同一有明确口径的里程碑也可比较。原型对营收、子市场份额对产品进展均填 false。"""
+POSITION_SCHEMA = """\n位置复核必须返回 JSON。下面两个 check 展示各自的完整字段。实际 field 必须用输入给定的编号，
+field_paths 指明它属于 position.for 或 position.against。每个 for 项填独立的 company_milestone 布尔字段，
+每个 against 项填独立的 like_for_like 布尔字段，成立填 true，否则填 false。reason 只写解释，不能代替布尔字段。
+{"checks":[{"field":"F1","status":"supported","inference":"direct","company_milestone":true,
+"reason":"原文明确记录本公司产品获批","evidence":[{"ref":"S1","quote_id":"Q1"}]},
+{"field":"F2","status":"insufficient","inference":"related","like_for_like":false,
+"reason":"两边验证场景不同","evidence":[]}]}"""
 
 
 # Frozen per job (analyze_job.freeze_summary_policy): a summary that fails review is
@@ -153,6 +165,7 @@ def numbered(context):
             meta = meta if isinstance(meta, dict) else {}
         except ValueError:
             meta = {}
+        meta = evidence.get('source_metadata') or meta
         # Collection proves provenance, not that a source is company news.
         code = 'S' + str(len(result) + 1)
         result[code] = dict(kind='public', text=text, context=text,
@@ -180,14 +193,20 @@ def _refs(value, sources):
     return found
 
 
-def _checked(execution, reviewer, guard, batch, refs, sources, *, split=True, supporting=None):
+def _checked(execution, reviewer, guard, batch, refs, sources, *, split=True, supporting=None, position_proofs=None):
     """Issues and receipts for one review batch. A malformed reply is reviewed once more in
     two halves (new, smaller requests); a half still malformed marks its own fields."""
     guard()
+    structured_position = batch.get('position_review_schema') == 2
     key = 'section-review:' + digest([review.VERSION, batch])[:40]
     saved = execution.read_checkpoint(key)
     if saved is None:
-        saved = _review(reviewer, review.CONSISTENCY_SYSTEM if batch['phase'] == 'consistency' else review.SYSTEM, batch)
+        system = review.CONSISTENCY_SYSTEM if batch['phase'] == 'consistency' else review.SYSTEM
+        if position_proofs is not None and batch['phase'] == 'fields':
+            system += POSITION_SUPPORT
+            if structured_position:
+                system += POSITION_SCHEMA
+        saved = _review(reviewer, system, batch)
         execution.checkpoint_chunked(key, saved)
     try:
         if saved.get('response') is None:
@@ -198,8 +217,23 @@ def _checked(execution, reviewer, guard, batch, refs, sources, *, split=True, su
             found = review.validate_review(saved['response'], batch)
             flagged = {issue['field'] for issue in found}
             for check in saved['response'].get('checks', []):
+                field = check['field']
                 quoted = {witness['ref'] for witness in check.get('evidence', []) if witness.get('ref') in sources}
                 refs.update(quoted)
+                item = _item(field) if position_proofs is not None else None
+                if item and item[0] in ('for', 'against'):
+                    group, index = item
+                    marker = 'company_milestone' if group == 'for' else 'like_for_like'
+                    missing_marker = structured_position and type(check.get(marker)) is not bool
+                    direct = not structured_position or check.get('inference') == 'direct'
+                    if (field not in flagged and check['status'] == 'supported' and check.get(marker) is True
+                            and direct and quoted and field.endswith('.text')):
+                        row = batch['analysis']['position'][group][index]
+                        position_proofs[digest([group, row])] = sorted(quoted)
+                    elif field not in flagged or not structured_position:
+                        found.append(dict(field=field, code='evidence_insufficient',
+                                          reason=(f'position review missing boolean {marker}' if missing_marker else
+                                                  'position item has no verified milestone or like-for-like comparison')))
                 # Sources that verified a scalar field (route, summary, headline): list
                 # items carry their own refs, and a support claim validation rejected
                 # (unquoted or partial) supports nothing.
@@ -215,7 +249,7 @@ def _checked(execution, reviewer, guard, batch, refs, sources, *, split=True, su
             for chunk in (fields[:half], fields[half:]):
                 sub = {**batch, 'fields': {path: batch['fields'][path] for path in chunk}}
                 found, keys = _checked(execution, reviewer, guard, sub, refs, sources, split=False,
-                                       supporting=supporting)
+                                       supporting=supporting, position_proofs=position_proofs)
                 issues.extend(found)
                 receipts.extend(keys)
             return issues, receipts
@@ -259,9 +293,10 @@ def evaluate(execution, raw, sources, reviewer, guard, retained=None):
     isolated = _isolated(execution)
     withhold = withholds_summary(execution)
     counter_signature = None
+    protocol = execution.read_checkpoint('analysis_review_sources_v1') or {}
+    frozen_version = protocol.get('version', 1)
     if isolated:
         from project_watch.studio import review_source_traversal as traversal
-        frozen_version = (execution.read_checkpoint('analysis_review_sources_v1') or {}).get('version', 1)
         contract = [frozen_version, review.VERSION, traversal.PROTOCOL,
                     traversal.COUNTER_SYSTEM + traversal.METRIC_SCOPE]
         if frozen_version >= 4:
@@ -298,11 +333,29 @@ def evaluate(execution, raw, sources, reviewer, guard, retained=None):
             continue
         try:
             part, _uncited = _sanitize(part, sources)
+            position_proofs = {} if name == 'position' and frozen_version >= 6 else None
+            if position_proofs is not None:
+                part.update(summary='', verdict='unclear', confidence='low')
+            if name == 'position' and frozen_version >= 7 and 'competition_window' in part:
+                window = part.pop('competition_window')
+                # Only the qualitative basis can be published. An unsupported or
+                # malformed optional estimate must not block the cited points.
+                if isinstance(window, dict) and isinstance(basis := window.get('basis'), str) and basis.strip():
+                    part['competition_window'] = {'basis': basis}
             refs = _refs(part, sources)
             if not refs:
                 raise ValueError('section has no evidence')
             payload = review.review_input({name: part}, {'numbered': sources})
             payload['fields'] = {path: text for path, text in payload['fields'].items() if _reviewed(path)}
+            if position_proofs is not None:
+                payload['position_company'] = protocol.get('position_company', {})
+                if frozen_version >= 8:
+                    payload['position_review_schema'] = 2
+                payload['bound_evidence'] = {
+                    path: part[group][index]['refs']
+                    for path in payload['fields'] if (item := _item(path))
+                    for group, index in (item,) if group in ('for', 'against') and path.endswith('.text')
+                }
             batches = review.review_batches(payload)
         except (ValueError, TypeError, KeyError):
             outcomes[name] = dict(status='rejected', issues=['invalid_section_or_reference'])
@@ -314,7 +367,8 @@ def evaluate(execution, raw, sources, reviewer, guard, retained=None):
         supporting = set()
         try:
             for batch in batches:
-                found, keys = _checked(execution, reviewer, guard, batch, refs, sources, supporting=supporting)
+                found, keys = _checked(execution, reviewer, guard, batch, refs, sources, supporting=supporting,
+                                       position_proofs=position_proofs)
                 issues.extend(found)
                 receipts.extend(keys)
         except ModelError as exc:
@@ -331,9 +385,11 @@ def evaluate(execution, raw, sources, reviewer, guard, retained=None):
         outcomes[name] = dict(status='approved' if trimmed is not None else 'rejected', issues=issues,
                               refs=sorted(_refs(trimmed, sources) if trimmed is not None else refs),
                               review_receipts=receipts, dropped=dropped, blocking=blocking)
-        if (execution.read_checkpoint('analysis_review_sources_v1') or {}).get('version', 1) >= 5:
+        if frozen_version >= 5:
             # Only v5 jobs use it; older jobs keep their original outcome (and publication identity).
             outcomes[name]['supporting_refs'] = sorted(supporting)
+        if position_proofs is not None:
+            outcomes[name]['position_proofs'] = position_proofs
         _withhold(trimmed, outcomes[name], held)
         if trimmed is None:
             basis, removed, _ = trim(part, issues, keep_blocked=True)
@@ -430,6 +486,21 @@ def evaluate(execution, raw, sources, reviewer, guard, retained=None):
             raw[name] = valid[name] = trimmed
             outcomes[name].update(refs=sorted(_refs(trimmed, sources)), dropped=outcomes[name]['dropped'] + dropped,
                                   issues=outcomes[name]['issues'] + mine)
+    if 'position' in valid:
+        position = outcomes['position']
+        if position['status'] == 'approved' and (proofs := position.pop('position_proofs', None)) is not None:
+            part = valid['position']
+            for group in ('for', 'against'):
+                part[group] = [{**row, 'refs': verified} for row in part.get(group) or ()
+                               if (verified := proofs.get(digest([group, row])))]
+            anchors = part['against'] or part['for']
+            if anchors:
+                lead = anchors[0]
+                part['summary'] = lead['text']
+                position.update(position_scope='peer_evidence_scope', summary_refs=lead['refs'])
+            else:
+                position['summary_withheld'] = '本轮补充了竞品动态，暂无可用的阶段依据或对照。'
+            position['refs'] = sorted(_refs(part, sources))
     guard()
     return outcomes
 
@@ -496,11 +567,12 @@ def publish(pipeline, execution, context, raw, sources, outcomes, guard, *, targ
             continue
         try:
             withhold = withholds_summary(execution)
+            part = raw[name]
             problem = ((execution.read_checkpoint('analysis_review_sources_v1') or {}).get('version', 1) >= 2
-                       and normalization_problem(generator, name, raw[name], sources))
+                       and normalization_problem(generator, name, part, sources))
             if problem and not withhold:
                 raise ValueError('section summary replaced by normalization guard')
-            full = generator.normalize({name: raw[name]}, sources)
+            full = generator.normalize({name: part}, sources)
             normalized = full[name]
             if withhold and (problem or not normalized.get('summary')):
                 # A guard placeholder or a blank summary is not a conclusion: publish the
@@ -524,14 +596,27 @@ def publish(pipeline, execution, context, raw, sources, outcomes, guard, *, targ
                     result['summary_withheld'] = problem or 'summary_blank_after_normalization'
             if not normalized.get('summary') and not withhold:
                 raise ValueError('section has no supported summary')
-            accepted[name] = normalized
+            if (context.get('scope') != 'internal' and (execution.read_checkpoint('analyze_protocol_v2') or {}).get('dated_claims')
+                    and review.has_unanchored_time(normalized)):
+                result.update(status='rejected', issues=['unanchored_time_claim'])
+                continue
+            if name == 'position' and result.get('position_scope') == 'peer_evidence_scope' and normalized.get('summary'):
+                normalized.update(verdict='unclear', state='judged', verdict_source='policy')
+                normalized['reason_codes'] = [*normalized.get('reason_codes', []), 'peer_evidence_scope']
+                normalized['summary_refs'] = [
+                    {'code': ref, 'kind': 'public', 'label': '公开依据',
+                     'text': sources[ref]['title'], 'url': sources[ref]['url'], 'date': sources[ref]['date'],
+                     'source': sources[ref]['source']}
+                    for ref in result['summary_refs']]
+                normalized['evidence_counts']['sources'] = len({sources[ref]['evidence_version_id'] for ref in result['refs']})
+            accepted[name] = normalized, part
             # Points the normalizer's guards omitted are recorded like review-trimmed ones.
             omitted = [c['path'] for c in (*full.get('consistency_checks', ()), *full.get('qualifier_checks', ()))
                        if c.get('action') in ('omitted', 'uncertain') and str(c.get('path', '')).startswith(name + '.')]
             for path in dict.fromkeys(omitted):
                 parts = path.split('.')
                 if len(parts) >= 3 and parts[2].isdigit():
-                    points = raw[name].get(parts[1]) if isinstance(raw[name], dict) else None
+                    points = part.get(parts[1]) if isinstance(part, dict) else None
                     kept = {p.get('text') for p in normalized.get(parts[1]) or () if isinstance(p, dict)}
                     if isinstance(points, list) and int(parts[2]) < len(points) and isinstance(points[int(parts[2])], dict) \
                             and points[int(parts[2])].get('text') not in kept:
@@ -546,9 +631,9 @@ def publish(pipeline, execution, context, raw, sources, outcomes, guard, *, targ
     with closing(execution.store._connect()) as db, db:
         db.execute('BEGIN IMMEDIATE')
         material_snapshot._guard(execution, db)
-        for name, section in accepted.items():
+        for name, (section, part) in accepted.items():
             key = PREFIX + name
-            signature = digest([context['id'], raw[name], outcomes[name], section])
+            signature = digest([context['id'], part, outcomes[name], section])
             identity = digest([pid, key, signature])
             exists = db.execute('SELECT 1 FROM studio_insight_versions WHERE id=?', (identity,)).fetchone()
             if exists:
@@ -571,7 +656,7 @@ def publish(pipeline, execution, context, raw, sources, outcomes, guard, *, targ
             if dependency['status'] != 'current':
                 raise ValueError('section evidence changed')
             previous = db.execute('SELECT version_id FROM studio_insight_heads WHERE project_id=? AND artifact_key=?', (pid, key)).fetchone()
-            record = dict(id=identity, section=name, analysis=section, raw=raw[name],
+            record = dict(id=identity, section=name, analysis=section, raw=part,
                 empty_analysis=generator.normalize({}, {}),
                 snapshot_id=context['id'], job_id=execution.job['id'], generated_at=now(),
                 parent_version_id=previous[0] if previous else None, evidence_ids=evidence_ids,

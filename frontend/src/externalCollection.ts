@@ -20,7 +20,7 @@ export function collectionChannelExecution(snapshot: CollectionReport, key: stri
 
 /** Project-level status, never proof that a particular source is being queried. */
 export function externalCollection(detail: ProjectDetail, channels?: string[]) {
-  const jobs = (detail.jobs ?? []).filter(j => j.kind === 'external' || j.kind === 'external_followup');
+  const jobs = (detail.jobs ?? []).filter(j => ['collect', 'analyze', 'external', 'external_followup'].includes(j.kind));
   const states = jobs.filter(j => j.status === 'running' || j.status === 'queued').map(j => ({job:j,state:jobWorkState(detail,j)}));
   if (detail.status_stale) return {label:'状态待更新',description:'暂时无法确认采集状态。'};
   if (detail.execution?.health?.restart_required) return {label:'采集受阻',description:'后台需要恢复；已有资料保留。'};
@@ -37,9 +37,9 @@ export function externalCollection(detail: ProjectDetail, channels?: string[]) {
     return {label, description:`${live.job_status === 'done' ? '最近一轮' : '本轮'}：${label}。本栏目目前暂无收录。`};
   }
   const moving = states.find(s => s.state === 'running' || s.state === 'waiting_response');
-  if (moving) return moving.job.runtime?.phase === 'collect'
-    ? {label:'正在收集',description:'项目公开信息正在收集；不代表正在查询本栏目所有来源，也不保证一定收录到结果。'}
-    : {label:'研究进行中',description:'项目外部研究正在推进；当前无法确认是否正在采集本栏目。'};
+  if (moving) return moving.job.kind === 'collect' || moving.job.runtime?.phase === 'collect'
+    ? {label:'正在收集',description:'项目正在收集公开信息。',active:true}
+    : {label:'正在核验公开信息',description:'已核验的动态会陆续显示。',active:true};
   if (states.some(s => s.state === 'stopping')) return {label:'正在结束',description:'本轮外部研究正在结束，尚未收录的内容不代表不存在。'};
   if (states.some(s => ['blocked','stalled','recovering','offline','waiting_restart'].includes(s.state))) return {label:'采集待恢复',description:'外部任务尚未恢复运行，已有资料保留。'};
   if (states.some(s => s.state === 'queued')) return {label:'等待收集',description:'外部任务正在排队，尚未开始采集。'};

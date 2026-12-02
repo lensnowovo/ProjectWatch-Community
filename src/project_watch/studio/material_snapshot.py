@@ -51,6 +51,12 @@ def _permitted(db, project_id, version_id):
 def _guard(execution, db):
     # Another job's unknown request is accounting, not a reason to stop (dispatch.py).
     execution._guard(db)
+    from project_watch.studio.agent_analysis import allowed, is_job
+
+    if is_job(execution.job):
+        if not allowed(db, execution.job):
+            raise HttpError('project_consent_required')
+        return
     project = db.execute('SELECT status,consent_at FROM studio_projects WHERE project_id=?',
                          (execution.job['project_id'],)).fetchone()
     if not project or project[0] != 'active':
@@ -59,7 +65,7 @@ def _guard(execution, db):
         raise HttpError('project_consent_required')
 
 
-def capture(execution):
+def capture(execution, *, version_ids=None):
     """Freeze current public originals, scope and collection receipts atomically.
 
     Replay returns the same manifest. Newly acquired material needs a new batch;
@@ -73,7 +79,7 @@ def capture(execution):
         # The manifest equals one captured at the moment the snapshot began.
         db.execute('BEGIN')
         try:
-            value = _existing(db, pid, key) or _manifest(db, pid, jid)
+            value = _existing(db, pid, key) or _manifest(db, pid, jid, version_ids=version_ids)
         finally:
             db.rollback()
     if 'id' in value:
@@ -97,11 +103,29 @@ def _existing(db, pid, key):
     return json.loads(previous[0]) if previous else None
 
 
-def _manifest(db, pid, jid):
+def peer_versions(store, pid):
+    """Use peer reports and earlier citations of this page, without reading their bodies."""
+    with closing(store._connect()) as db:
+        ids = {r[0] for r in db.execute(
+            "SELECT h.evidence_version_id FROM studio_evidence_heads h WHERE h.project_id=? AND "
+            "(h.source_key LIKE 'competition:%' OR h.evidence_version_id IN ("
+            "SELECT b.evidence_version_id FROM studio_items i JOIN studio_item_evidence b ON b.item_id=i.id "
+            "WHERE i.project_id=? AND i.category='competitor'))", (pid, pid),
+        )}
+        row = db.execute('SELECT v.record FROM studio_insight_heads h JOIN studio_insight_versions v ON v.id=h.version_id '
+                         "WHERE h.project_id=? AND h.artifact_key='page-summary:competition'", (pid,)).fetchone()
+        if row:
+            ids.update(json.loads(row[0]).get('evidence_ids', ()))
+    return ids
+
+
+def _manifest(db, pid, jid, *, version_ids=None):
     """The permitted public originals, analysis baseline, object versions and collection receipts."""
     materials, exclusions = [], []
-    for row in db.execute('SELECT evidence_version_id FROM studio_evidence_heads WHERE project_id=? ORDER BY source_key', (pid,)):
-        eid = row[0]
+    versions = (sorted(set(version_ids)) if version_ids is not None else
+                [row[0] for row in db.execute('SELECT evidence_version_id FROM studio_evidence_heads '
+                                             'WHERE project_id=? ORDER BY source_key', (pid,))])
+    for eid in versions:
         try:
             evidence = _permitted(db, pid, eid)
         except ValueError:

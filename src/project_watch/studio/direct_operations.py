@@ -16,6 +16,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 
 from project_watch.studio.http import Http, HttpError, Response
+from project_watch.studio.model_errors import MESSAGES
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS studio_direct_operations (
@@ -37,11 +38,19 @@ CREATE TABLE IF NOT EXISTS studio_direct_calls (
 """
 
 
+# A proved pre-send failure can be tried again with the same inputs. A paid
+# subcall already completed successfully is replayed through the existing lineage.
+_OUTCOME = """CASE WHEN unknown+pending>0 THEN 'unknown'
+    WHEN EXISTS (SELECT 1 FROM studio_direct_calls c WHERE c.operation_id=studio_direct_operations.id
+                 AND c.status='not_sent') THEN 'not_sent'"""
+
+
 class OperationBlocked(RuntimeError):
     def __init__(self, operation_id, status):
         self.operation_id, self.status = operation_id, status
-        super().__init__('这项操作仍在处理，请稍后查看。' if status == 'running' else
-                         '上次操作未完成，已停止重复请求。请检查服务记录后确认重试；可能重复计费。')
+        messages = {'running': '这项操作仍在处理，请稍后查看。',
+                    'not_sent': MESSAGES['connection_not_sent']}
+        super().__init__(messages.get(status, '上次操作未完成，已停止重复请求。请检查服务记录后确认重试；可能重复计费。'))
 
 
 class DirectOperations:
@@ -86,7 +95,7 @@ class DirectOperations:
             operation_id = str(uuid.uuid4())
             db.execute('INSERT INTO studio_direct_operations(id,fingerprint,kind,status,created_at) '
                        "VALUES (?,?,?,'running',?)", (operation_id, fingerprint, kind, at.isoformat()))
-            if previous and previous['status'] == 'retry_allowed':
+            if previous and previous['status'] in ('retry_allowed', 'not_sent'):
                 db.execute('INSERT INTO studio_direct_parents VALUES (?,?)', (operation_id, previous['id']))
         token = self.current.set(operation_id)
         try:
@@ -94,19 +103,19 @@ class DirectOperations:
             finished = datetime.now(UTC)
             with closing(self.store._connect()) as db, db:
                 db.execute('BEGIN IMMEDIATE')
-                state = db.execute('SELECT unknown,pending FROM studio_direct_operations WHERE id=?',
-                                   (operation_id,)).fetchone()
                 if commit is not None:
-                    if state['unknown'] + state['pending']:
-                        raise OperationBlocked(operation_id, 'unknown')
+                    state = db.execute(f"SELECT {_OUTCOME} ELSE 'done' END FROM studio_direct_operations WHERE id=?",
+                                       (operation_id,)).fetchone()[0]
+                    if state in ('unknown', 'not_sent'):
+                        raise OperationBlocked(operation_id, state)
                     result = commit(result, db)
                 encoded = json.dumps(result, ensure_ascii=False)
-                db.execute("UPDATE studio_direct_operations SET status=CASE WHEN unknown+pending>0 THEN 'unknown' ELSE 'done' END,"
+                db.execute(f"UPDATE studio_direct_operations SET status={_OUTCOME} ELSE 'done' END,"
                            'finished_at=?,valid_until=?,result_json=? WHERE id=?',
                            (finished.isoformat(), (finished + timedelta(seconds=ttl_seconds)).isoformat(), encoded, operation_id))
         except BaseException as exc:
             with closing(self.store._connect()) as db, db:
-                db.execute("UPDATE studio_direct_operations SET status=CASE WHEN unknown+pending>0 THEN 'unknown' ELSE 'failed' END,"
+                db.execute(f"UPDATE studio_direct_operations SET status={_OUTCOME} ELSE 'failed' END,"
                            'finished_at=? WHERE id=?', (datetime.now(UTC).isoformat(), operation_id))
                 state = db.execute('SELECT status FROM studio_direct_operations WHERE id=?', (operation_id,)).fetchone()[0]
             if state == 'unknown' and isinstance(exc, Exception):
@@ -134,6 +143,8 @@ class DirectOperations:
                     raise HttpError('request_outcome_unknown')
                 attempted = db.execute('SELECT status,response_status FROM studio_direct_calls WHERE operation_id=? AND call_key=?',
                                        (operation_id, call_key)).fetchone()
+                if attempted and attempted['status'] == 'not_sent':
+                    raise HttpError('connection_not_sent')
                 if attempted and (attempted['status'] in ('started', 'unknown') or (attempted['response_status'] or 0) >= 500):
                     raise HttpError('request_outcome_unknown')
                 # Replay only within this operation's explicitly authorised
@@ -154,10 +165,13 @@ class DirectOperations:
                 db.execute("INSERT OR REPLACE INTO studio_direct_calls(operation_id,call_key,status) VALUES (?,?,'started')", (operation_id, call_key))
             try:
                 response = original.transport(method, url, headers, body, timeout)
-            except BaseException:
+            except BaseException as exc:
+                not_sent = isinstance(exc, HttpError) and exc.code == 'connection_not_sent'
                 with closing(self.store._connect()) as db, db:
-                    db.execute('UPDATE studio_direct_operations SET unknown=unknown+1,pending=pending-1 WHERE id=?', (operation_id,))
-                    db.execute("UPDATE studio_direct_calls SET status='unknown' WHERE operation_id=? AND call_key=?", (operation_id, call_key))
+                    db.execute('UPDATE studio_direct_operations SET unknown=unknown+?,requests=requests-?,pending=pending-1 WHERE id=?',
+                               (int(not not_sent), int(not_sent), operation_id))
+                    db.execute("UPDATE studio_direct_calls SET status=? WHERE operation_id=? AND call_key=?",
+                               ('not_sent' if not_sent else 'unknown', operation_id, call_key))
                 raise
             with closing(self.store._connect()) as db, db:
                 # A server error is received, but may already have incurred cost.
