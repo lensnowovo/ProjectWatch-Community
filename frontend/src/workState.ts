@@ -3,12 +3,15 @@ import type { Job, Project, ProjectDetail, TaskJob } from "./api";
 const PAUSED_KINDS = new Set(["external", "external_followup", "public_profile", "landscape", "business", "competition", "details", "commercial"]);
 
 export function monitoringRevision(detail: ProjectDetail) {
-  return `${detail.project.last_external_at ?? ""}|${detail.monitoring_progress?.first_result_at ?? ""}|${detail.brief?.updated_at ?? ""}`;
+  return `${detail.project.last_external_at ?? ""}|${detail.monitoring_progress?.first_result_at ?? ""}|${detail.brief?.updated_at ?? ""}|${detail.event_revision ?? ""}`;
 }
 
 export function insightRevision(detail: ProjectDetail) {
-  return `${monitoringRevision(detail)}|${(detail.jobs ?? []).filter(j => (j.kind === "insight" || j.kind === "analyze"))
-    .map(j => `${j.id}:${j.status}:${j.finished_at ?? ""}`).join("|")}`;
+  // A running analysis can publish a section and save its round receipt separately.
+  // The project poll sees both revisions even if the job has not changed status.
+  return `${monitoringRevision(detail)}|${detail.dossier_saved?.judgment.revision ?? ""}|${(detail.jobs ?? [])
+    .filter(j => j.kind === "insight" || j.kind === "analyze")
+    .map(j => `${j.id}:${j.status}:${j.finished_at ?? ""}:${j.status === "running" ? j.runtime?.progress_at ?? "" : ""}`).join("|")}`;
 }
 
 export function workRevision(detail: ProjectDetail) {

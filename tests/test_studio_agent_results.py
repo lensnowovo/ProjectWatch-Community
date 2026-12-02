@@ -24,6 +24,70 @@ def route(pid):
     return f'/api/studio/agent/projects/{pid}/results'
 
 
+def test_partial_agent_draft_keeps_valid_outputs_and_reports_persisted_delivery(tmp_path):
+    from project_watch.studio.agent_results import round_delivery
+
+    app, web, pid, grant = setup_app(tmp_path)
+    body = payload()
+    company = web.get(f'/api/studio/projects/{pid}').json()['project']['name']
+    body['sources'][0]['text'] = f'{company} and Synthetic buyer signed a factory supply contract.'
+    claim = {'text': 'The contract indicates a new outlet.', 'refs': ['N1']}
+    invalid = {'text': 'Unlinked claim', 'refs': ['absent']}
+    body['brief']['summary']['text'] = '已执行36次联网搜索，79条查询。'
+    body['news'].append({**body['news'][0], 'key': 'bad-row', 'refs': ['absent']})
+    body['pages'] = {'external': {'sentences': [claim], 'details': [claim]}, 'chain': {'sentences': [invalid]}}
+    body['deep']['position']['summary'] = 'A new outlet is confirmed.'
+    body['deep']['technology'] = {'industry': [invalid]}
+    body['relations'] = [{'target': 'Synthetic buyer', 'role': 'customer', 'basis': claim},
+                         {'target': 'Somebody else', 'role': 'partner', 'basis': claim}]
+    endpoint = route(pid) + '/draft'
+    response = web.post(endpoint, headers=headers(grant), json=body)
+    assert response.status_code == 200, response.text
+    receipt = response.json()
+    assert receipt['news_count'] == receipt['relations_count'] == 1
+    assert receipt['pages'] == ['external'] and receipt['judgment_sections'] == ['position']
+    assert receipt['scope_version']
+    assert {r['field'] for r in receipt['rejected']} == {
+        'brief.summary', 'deep.technology.refs', 'news.1.refs', 'pages.chain.refs', 'relations.1.basis',
+    }
+    assert web.post(endpoint, headers=headers(grant), json=body).json() == receipt
+    changed = copy.deepcopy(body)
+    changed['news'][1]['refs'] = ['still-absent']
+    assert web.post(endpoint, headers=headers(grant), json=changed).status_code == 409
+    delivery = round_delivery(app.state.studio_store, pid, [receipt, {'batch_id': receipt['batch_id']}])
+    assert delivery == {'state': 'partial', 'news': 1, 'pages': ['external'], 'judgments': ['position'],
+                        'relations': 1, 'brief': False, 'research_notes': [body['brief']['summary']['text']]}
+    detail = web.get(f'/api/studio/projects/{pid}').json()
+    assert detail['page_summaries']['external']['text'] == claim['text']
+    assert detail['page_summaries']['external']['details'][0]['refs'][0]['url'] == body['sources'][0]['url']
+    assert not (detail['brief'] or {}).get('summary')
+    context = web.get(route(pid) + '/context', headers=headers(grant)).json()
+    assert context['news'][0]['key'] == 'factory-open' and 'signed a factory' not in json.dumps(context)
+
+    later = {k: body[k] for k in ('producer', 'sources')}
+    later.update(expected_version=receipt['version'], idempotency_key='batch-2',
+                 deep={'headline': 'Technology', 'technology': {'summary': claim['text'], 'industry': [claim]}})
+    next_receipt = web.post(endpoint, headers=headers(grant), json=later).json()
+    assert next_receipt['judgment_sections'] == ['technology']
+    insight = web.get(f'/api/studio/projects/{pid}/insight').json()['record']['analysis']
+    assert insight['position']['summary'] == body['deep']['position']['summary']
+    assert insight['technology']['summary'] == claim['text']
+    assert web.get(route(pid) + '/context', headers=headers(grant)).json()['news'] == context['news']
+
+
+def test_legacy_process_brief_gets_saved_company_signal_without_rewriting_history(tmp_path):
+    _, web, pid, grant = setup_app(tmp_path)
+    body = payload()
+    body['brief']['summary']['text'] = '已执行36次联网搜索调用、79条查询。'
+    response = web.post(route(pid), headers=headers(grant), json=body)
+    assert response.status_code == 201
+    detail = web.get(f'/api/studio/projects/{pid}').json()
+    assert detail['brief']['summary'] == 'Factory opened. Agent interpretation: monitor ramp-up.'
+    assert detail['brief']['summary_refs'][0]['url'] == body['sources'][0]['url']
+    assert detail['page_summaries']['brief']['details'][0]['text'] == 'A new factory opened.'
+    assert web.get(route(pid) + '/current', headers=headers(grant)).json()['record']['brief']['summary'] == body['brief']['summary']
+
+
 def test_round_trip_atomic_replay_and_existing_pages(tmp_path):
     app, web, pid, grant = setup_app(tmp_path)
     app.state.studio_store.set_note(pid, 'Keep human note')
@@ -173,3 +237,118 @@ def test_unknown_event_date_uses_old_publication_not_import_time_for_recency(tmp
     event=app.state.studio_store.list_events(project_id=pid)[0]
     assert event['event_at'] is None
     assert event['sources'][0]['published_at']=='2020-01-01'
+
+@pytest.mark.parametrize('variant', ['same_event', 'different_model', 'different_date', 'planned', 'different_url'])
+def test_agent_incremental_event_identity_is_independent_of_generated_key(tmp_path, variant):
+    app, web, pid, grant = setup_app(tmp_path)
+    original = payload()
+    source = original['sources'][0]
+    source.update(url='https://company.example/news/2026/42', title='Official product launch')
+    event = original['news'][0]
+    event.update(key='old-key', title='合成厂商发售两款便携仪器',
+                 summary='合成厂商同日推出AB20和CD30两款便携仪器。')
+    first = web.post(route(pid), headers=headers(grant), json=original)
+    assert first.status_code == 201, first.text
+    store = app.state.studio_store
+    saved = store.list_events(project_id=pid)[0]
+    store.set_event_status(saved['id'], 'read')
+    update = copy.deepcopy(original)
+    update.update(expected_version=first.json()['version'], idempotency_key='batch-2')
+    changed = update['news'][0]
+    changed.update(key='new-key', title='合成厂商推出AB20与CD30', summary='AB20和CD30两款仪器今天开售。')
+    if variant == 'different_model':
+        changed.update(title='合成厂商推出AB21与CD30', summary='AB21和CD30两款仪器今天开售。')
+    if variant == 'different_date':
+        changed['event_at'] = '2026-07-04'
+    if variant == 'planned':
+        changed['title'] = '合成厂商计划推出AB20与CD30'
+    if variant == 'different_url':
+        update['sources'][0]['url'] = 'https://company.example/news/2026/43'
+    response = web.post(route(pid), headers=headers(grant), json=update)
+    assert response.status_code == 201, response.text
+    assert web.post(route(pid), headers=headers(grant), json=update).json() == response.json()
+    latest = web.get(route(pid) + '/current', headers=headers(grant)).json()['record']
+    assert latest['news'][0]['event_at'] == changed['event_at']
+    assert len(store.list_events(project_id=pid)) == (1 if variant == 'same_event' else 2)
+    if variant == 'same_event':
+        assert latest['event_ids']['new-key'] == saved['id']
+        saved_again = store.list_events(project_id=pid)[0]
+        assert (saved_again['title'], saved_again['status']) == (saved['title'], 'read')
+        assert len(web.get(f'/api/studio/feed?project_id={pid}').json()) == 1
+
+def test_agent_changed_key_stays_linked_with_another_article_and_preserves_dismissal(tmp_path):
+    app, web, pid, grant = setup_app(tmp_path)
+    original = payload()
+    first = web.post(route(pid), headers=headers(grant), json=original)
+    assert first.status_code == 201, first.text
+    store = app.state.studio_store
+    initial = store.list_events(project_id=pid)[0]
+    update = copy.deepcopy(original)
+    update.update(expected_version=first.json()['version'], idempotency_key='changed-key')
+    update['news'][0].update(key='same-event-new-key')
+    second = web.post(route(pid), headers=headers(grant), json=update)
+    assert second.status_code == 201, second.text
+    assert len(store.list_events(project_id=pid)) == 1
+    update.update(expected_version=second.json()['version'], idempotency_key='second-article')
+    update['sources'][0]['url'] = 'https://another.example/news/a'
+    third = web.post(route(pid), headers=headers(grant), json=update)
+    assert third.status_code == 201, third.text
+    assert len(store.list_events(project_id=pid)) == 1
+    assert len(web.get(f'/api/studio/events?project_id={pid}').json()[0]['sources']) == 2
+    store.set_event_status(initial['id'], 'dismissed')
+    update.update(expected_version=third.json()['version'], idempotency_key='already-dismissed')
+    update['sources'][0]['url'] = original['sources'][0]['url']
+    update['news'][0]['key'] = 'another-key'
+    fourth = web.post(route(pid), headers=headers(grant), json=update)
+    assert fourth.status_code == 201, fourth.text
+    assert not store.list_events(project_id=pid)
+    assert web.get(route(pid)+'/current', headers=headers(grant)).json()['record']['event_ids']['another-key'] == initial['id']
+
+
+@pytest.mark.parametrize('a,b', [
+    ('合成公司宣布与甲方签订智能制造设备长期采购合同', '合成公司宣布与乙方签订智能制造设备长期采购合同'),
+    ('合成公司宣布在苏州启动工业传感器生产基地建设', '合成公司宣布在杭州启动工业传感器生产基地建设'),
+    ('合成公司在日本发布AB20与CD30', '合成公司在韩国推出AB20与CD30'),
+])
+def test_shared_article_does_not_join_distinct_counterparties_or_markets(a, b):
+    from types import SimpleNamespace
+
+    from project_watch.studio.agent_results import _same_event
+
+    assert not _same_event(SimpleNamespace(title=a, summary=a), {'title': b, 'summary': b},
+                           ['合成公司'], 'https://company.example/news/33')
+
+
+@pytest.mark.parametrize('headline,first,second', [
+    ('合成厂发布财务报告', '2025年第一季度营收4亿元。', '2025年第三季度营收4亿元。'),
+    ('合成厂披露采购合同', '与合成甲方签署工业设备采购合同。', '与合成乙方签署工业设备采购合同。'),
+])
+def test_generic_shared_headline_does_not_override_specific_summary(headline, first, second):
+    from types import SimpleNamespace
+
+    from project_watch.studio.agent_results import _same_event
+
+    assert not _same_event(SimpleNamespace(title=headline, summary=first),
+                           {'title': headline, 'summary': second}, ['合成厂'], 'https://example.test/digest')
+
+
+def test_matching_key_revises_its_source_but_another_key_cannot(tmp_path):
+    app, web, pid, grant = setup_app(tmp_path)
+    request = payload()
+    first = web.post(route(pid), headers=headers(grant), json=request).json()
+    request['news'][0]['key'] = 'alias'
+    request.update(expected_version=first['version'], idempotency_key='alias-start')
+    second = web.post(route(pid), headers=headers(grant), json=request).json()
+    request['sources'][0]['text'] = 'The factory started pilot production in July.'
+    request.update(expected_version=second['version'], idempotency_key='alias-correction')
+    corrected = web.post(route(pid), headers=headers(grant), json=request)
+    assert corrected.status_code == 201, corrected.text
+    store = app.state.studio_store
+    with store._connect() as db:
+        assert db.execute("SELECT body FROM studio_items WHERE project_id=?", (pid,)).fetchone()[0] == request['sources'][0]['text']
+    request['news'][0]['key'] = 'new-alias'
+    request['sources'][0]['text'] = 'A different extraction for the same article.'
+    request.update(expected_version=corrected.json()['version'], idempotency_key='new-alias')
+    assert web.post(route(pid), headers=headers(grant), json=request).status_code == 201
+    with store._connect() as db:
+        assert db.execute("SELECT body FROM studio_items WHERE project_id=?", (pid,)).fetchone()[0] == 'The factory started pilot production in July.'

@@ -22,13 +22,12 @@ const Home = component.exports.default;
 const render = (props) => renderToStaticMarkup(React.createElement(StaticRouter, { location: "/" },
   React.createElement(Home, { modelReady: false, agentMode: false, error: null, onRetry() {}, ...props })));
 
-test("empty cover keeps the original artwork and offers model setup", () => {
+test("empty cover offers one starting point before the connection pages", () => {
   const html = render({ projects: [] });
   assert.match(html, /hero-waves/);
   assert.doesNotMatch(html, /上传商业计划书（BP）识别公司/);
-  assert.match(html, /添加第一个项目/);
-  assert.match(html, /href="\/new"/);
-  assert.match(html, /先配置模型/);
+  assert.match(html, /href="\/setup"[^>]*>开始使用/);
+  assert.doesNotMatch(html, /连接 Codex|配置 API|添加第一个项目/);
 });
 
 test("existing projects retain the cover with feed and portfolio destinations", () => {
@@ -58,17 +57,17 @@ test("failed initial reading offers retry without claiming there are no projects
   assert.doesNotMatch(html, /添加第一个项目|正在读取项目/);
 });
 
-test("configured empty portfolio does not ask to configure a model again", () => {
+test("configured empty portfolio goes straight to adding a project", () => {
   const html = render({ projects: [], modelReady: true });
   assert.match(html, /输入公司名称，或上传商业计划书（BP）识别公司/);
   assert.match(html, /添加第一个项目/);
-  assert.doesNotMatch(html, /先配置模型/);
+  assert.doesNotMatch(html, /配置 API|连接 Codex/);
 });
 
 test("agent-mode onboarding points to project authorization and keeps materials optional", () => {
   const html = render({ projects: [], modelReady: true, agentMode: true });
-  assert.match(html, /在「授权项目」中输入公司名称，可附上商业计划书/);
-  assert.doesNotMatch(html, /识别公司|先配置模型/);
+  assert.match(html, /输入公司名称，可附上商业计划书/);
+  assert.doesNotMatch(html, /识别公司|配置 API/);
 });
 
 test("working routes stay free of line artwork and retain a real home link", () => {

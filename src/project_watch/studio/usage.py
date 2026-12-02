@@ -72,10 +72,11 @@ def direct_http(store, original, *, is_model, provider):
         started = time.monotonic()
         try:
             response = original.transport(method, url, headers, body, timeout)
-        except BaseException:
+        except BaseException as exc:
+            status = 'not_sent' if isinstance(exc, HttpError) and exc.code == 'connection_not_sent' else 'unknown'
             with closing(store._connect()) as db, db:
-                db.execute("UPDATE studio_direct_model_calls SET status='unknown',elapsed_ms=?,finished_at=? WHERE id=?",
-                           (int((time.monotonic() - started) * 1000), now(), call_id))
+                db.execute("UPDATE studio_direct_model_calls SET status=?,elapsed_ms=?,finished_at=? WHERE id=?",
+                           (status, int((time.monotonic() - started) * 1000), now(), call_id))
             raise
         counts = reported(response)
         with closing(store._connect()) as db, db:
@@ -97,9 +98,9 @@ def rows(store, days=30):
     since = (datetime.now(UTC).date() - timedelta(days=max(1, min(int(days), 365)) - 1)).isoformat()
     with closing(store._connect()) as db:
         calls = db.execute('SELECT created_at,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens '
-                           "FROM studio_job_calls WHERE kind='model' AND usage_version=1 AND created_at>=? "
+                           "FROM studio_job_calls WHERE kind='model' AND usage_version=1 AND status!='not_sent' AND created_at>=? "
                            'UNION ALL SELECT created_at,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens '
-                           'FROM studio_direct_model_calls WHERE created_at>=?', (since, since)).fetchall()
+                           "FROM studio_direct_model_calls WHERE status!='not_sent' AND created_at>=?", (since, since)).fetchall()
         legacy = db.execute('SELECT * FROM studio_usage WHERE day>=?', (since,)).fetchall()
     totals = {}
     def day_row(day):
@@ -143,7 +144,7 @@ def jobs(store, project_id, *, limit=30):
                 COALESCE(sum(h.hits),0) replay_hits,min(c.request_limit) min_request_limit,
                 max(c.request_limit) max_request_limit
                 FROM studio_job_calls c LEFT JOIN studio_job_cache_hits h
-                ON c.job_id=h.job_id AND c.call_key=h.call_key WHERE c.job_id=? GROUP BY c.kind''', (job['id'],))]
+                ON c.job_id=h.job_id AND c.call_key=h.call_key WHERE c.job_id=? AND c.status!='not_sent' GROUP BY c.kind''', (job['id'],))]
             query_uses = {r['outcome']: r['n'] for r in db.execute('SELECT outcome,count(*) n '
                 'FROM studio_query_uses WHERE project_id=? AND job_id=? GROUP BY outcome', (project_id, job['id']))}
             result.append({**dict(job), 'purpose': job['kind'], 'token_budget': None,

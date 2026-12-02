@@ -154,7 +154,7 @@ def deliver_batches(pipeline, execution, llm, company, sources, selected, target
             raise ModelError('已保存核验结果；未重发结果不明的请求', code='unknown_not_resent')
 
     draft = analyze_job.draft_sections(
-        execution, llm, pipeline.insight_generator.SYSTEM + analyze_job.GUIDANCE,
+        execution, llm, analyze_job.judgment_system(execution, pipeline.insight_generator),
         company, sources if draft_sources is None else draft_sources, selected, targets, on_draft=deliver, seed=seed)
     from project_watch.studio.incremental_drafting import seed_stands
     if seed_stands(execution, seed):

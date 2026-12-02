@@ -30,13 +30,13 @@ test("upload layout has generous desktop space and short-viewport limits", () =>
   assert.match(css, /\.upload-drop \{ min-height: 160px/);
 });
 
-test("project consent still discloses model transfer and public search", () => {
+test("private attachments require a confirmation identifying the analysis destination", () => {
   const text = source("pages/NewProject.tsx");
-  assert.match(text, /份资料将发送至模型/);
-  assert.match(text, /后续资料将发送至配置的模型分析/);
-  assert.match(text, /公司、产品、核心人员与竞品名称用于公开新闻、论文、临床与专利检索/);
-  assert.match(text, /AI 整理的内容都附原文出处/);
-  assert.match(text, /disabled=\{!consent/);
+  assert.match(text, /允许将附件中提取的内容发送给 \$\{host\}，由 \$\{model\.model\} 分析/);
+  assert.match(text, /attachmentBinding = attachment_analysis_binding/);
+  assert.match(text, /api\.resolve\(input\)/);
+  assert.doesNotMatch(text, /api\.resolve\(input,/);
+  assert.doesNotMatch(text, /type="checkbox"/);
   assert.doesNotMatch(text, /每份 ≤20MB/);
 });
 

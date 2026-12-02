@@ -22,6 +22,7 @@ def test_old_settings_are_read_without_rewrite_and_default_binding_is_unchanged(
     old = asdict(settings)
     old.pop('collection_overlap_days')
     old.pop('collection_baseline_days')
+    old.pop('prefer_agent_analysis')
     assert research_binding_settings(settings) == old
     assert settings.collection_overlap_days == 7 and settings.collection_baseline_days == 30
     assert path.read_bytes() == before and not path.with_suffix('.json.bak').exists()

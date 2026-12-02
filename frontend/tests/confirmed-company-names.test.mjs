@@ -5,12 +5,11 @@ import { readFileSync } from 'node:fs';
 const page = readFileSync(new URL('../src/pages/NewProject.tsx', import.meta.url), 'utf8');
 const api = readFileSync(new URL('../src/api.ts', import.meta.url), 'utf8');
 
-test('one confirmation submits only the displayed company abbreviation, not mixed search aliases', () => {
-  assert.match(page, /field\("short_name", "公司简称"/);
-  assert.match(page, /品牌、产品与其他检索词/);
-  assert.match(page, /const companyNames = payload\.short_name \? \[payload\.short_name\] : \[\];/);
-  assert.match(page, /api\.createProject\(payload, drafts\.map\(.*points, companyNames\)/);
-  assert.doesNotMatch(page, /companyNames\s*=\s*.*aliases/);
+test('quick entry submits the selected legal name without accepting model-proposed aliases', () => {
+  assert.match(page, /legal_name: candidate\.legal_name\.trim\(\)/);
+  assert.match(page, /legal_name: input, entity_source: "manual"/);
+  assert.match(page, /api\.createNewApiProject\(entity, drafts\.current/);
+  assert.doesNotMatch(page, /candidate\.(aliases|short_name)|confirmed_company_names/);
 });
 
 test('API preserves the distinction between absent alias intent and explicit removal', () => {

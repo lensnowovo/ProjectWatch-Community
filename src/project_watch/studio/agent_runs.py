@@ -13,13 +13,17 @@ import sys
 import threading
 import time
 import uuid
+from collections import Counter
 from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from project_watch.studio.settings import SettingsUnavailable
 from project_watch.studio.store import now
 
 TIMEOUT_SECONDS = 45 * 60
@@ -27,7 +31,8 @@ TIMEOUT_SECONDS = 45 * 60
 # these off the run has web search and the bridge, which the project grant bounds. Code mode stays on: this Codex
 # routes MCP calls through it, and without a shell its scripts cannot read files (checked with a canary file).
 LOCAL_TOOLS = ('shell_tool', 'unified_exec', 'view_image', 'image_generation', 'multi_agent', 'plugins', 'apps', 'hooks')
-WRITE_TOOLS = ('submit_monitoring_results', 'update_monitoring_scope')
+RESULT_TOOLS = ('submit_monitoring_results', 'submit_monitoring_batch')
+WRITE_TOOLS = (*RESULT_TOOLS, 'update_monitoring_scope')
 RENEW_BEFORE_SECONDS = 3 * 24 * 3600
 ACTIVE = ('queued', 'running')
 SCHEMA = '''CREATE TABLE IF NOT EXISTS studio_agent_runs (
@@ -54,30 +59,70 @@ class AutoSettings(BaseModel):
     connection_id: str | None = None
     cadence_days: int = Field(default=7, ge=1, le=30)
     run_now: StrictBool = False
+    analyze_with_model: StrictBool | None = None
+    expected_analysis_binding: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
+    analyze_with_glm: StrictBool | None = None
 
 
 def _utc(value):
     return datetime.fromisoformat(value).astimezone(UTC) if value else None
 
 
-def locate_codex():
-    """The native Codex executable. The npm shim is a .cmd file that would need a console."""
+def is_legacy_glm(model):
+    """The old client explicitly offered GLM, so its authorization stays GLM-only."""
+    return model.model.lower().startswith('glm-') and urlsplit(model.base_url).hostname == 'open.bigmodel.cn'
+
+
+def _windows_registered_paths():
+    import winreg
+
+    # Desktop launchers can inherit a PATH from before the user installed the CLI.
+    for hive, key in ((winreg.HKEY_CURRENT_USER, 'Environment'),
+                      (winreg.HKEY_LOCAL_MACHINE, r'SYSTEM\CurrentControlSet\Control\Session Manager\Environment')):
+        with suppress(OSError):
+            with winreg.OpenKey(hive, key) as environment:
+                value, _ = winreg.QueryValueEx(environment, 'Path')
+            if isinstance(value, str):
+                yield os.path.expandvars(value)
+
+
+def _windows_codex_commands(paths):
+    if os.name == 'nt':
+        from ctypes import windll
+
+        drive_type = lru_cache(maxsize=32)(windll.kernel32.GetDriveTypeW)
+    else:
+        drive_type = None
+    seen = set()
+    for value in paths:
+        for item in value.split(os.pathsep):
+            directory = Path(item.strip().strip('"'))
+            key = os.path.normcase(directory)
+            if not directory.is_absolute() or directory.drive.startswith('\\\\') or key in seen:
+                continue
+            if drive_type and drive_type(directory.anchor) == 4:  # DRIVE_REMOTE
+                continue
+            seen.add(key)
+            with suppress(OSError):
+                native = directory / 'codex.exe'
+                if native.is_file():
+                    yield [str(native)]
+                package = directory / 'node_modules' / '@openai' / 'codex'
+                for pattern in ('node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe', 'vendor/*/bin/codex.exe'):
+                    for candidate in sorted(package.glob(pattern)):
+                        if candidate.is_file():
+                            yield [str(candidate)]
+
+
+def _codex_commands():
+    """Yield native executables without running npm's Windows command shim."""
     override = os.environ.get('PROJECT_WATCH_CODEX_COMMAND')
     if override:
-        return json.loads(override)
-    found = shutil.which('codex')
-    if not found:
-        return None
-    path = Path(found)
-    if os.name != 'nt':
-        return [str(path)]
-    if path.suffix.lower() == '.exe':
-        return [str(path)]
-    package = path.parent / 'node_modules' / '@openai' / 'codex'
-    for pattern in ('node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe', 'vendor/*/bin/codex.exe'):
-        for candidate in sorted(package.glob(pattern)):
-            return [str(candidate)]
-    return None
+        yield json.loads(override)
+    elif os.name == 'nt':
+        yield from _windows_codex_commands((os.environ.get('PATH', ''), *_windows_registered_paths()))
+    elif found := shutil.which('codex'):
+        yield [found]
 
 
 def _child_env(command):
@@ -101,6 +146,17 @@ def _quiet_run(command, timeout):
                           timeout=timeout, creationflags=flags, env=_child_env(command))
 
 
+def locate_codex():
+    """Return a usable command and its version for both setup and the runner."""
+    for command in _codex_commands():
+        with suppress(OSError, subprocess.SubprocessError):
+            result = _quiet_run([*command, '--version'], 20)
+            lines = result.stdout.decode('utf-8', 'replace').strip().splitlines()
+            if result.returncode == 0 and lines and lines[-1].startswith('codex-cli '):
+                return command, lines[-1][:60]
+    return None
+
+
 _STATUS_CACHE: dict = {}
 
 
@@ -109,17 +165,13 @@ def codex_status():
     cached = _STATUS_CACHE.get('value')
     if cached and time.monotonic() - _STATUS_CACHE['at'] < 300:
         return cached
-    command = locate_codex()
     result = {'available': False, 'logged_in': False, 'version': ''}
-    if command:
-        try:
-            version = _quiet_run([*command, '--version'], 20)
-            if version.returncode == 0:
-                result['available'] = True
-                result['version'] = version.stdout.decode('utf-8', 'replace').strip().splitlines()[-1][:60]
-                result['logged_in'] = _quiet_run([*command, 'login', 'status'], 20).returncode == 0
-        except (OSError, subprocess.SubprocessError, IndexError):
-            pass
+    located = locate_codex()
+    if located:
+        command, version = located
+        result.update(available=True, version=version)
+        with suppress(OSError, subprocess.SubprocessError):
+            result['logged_in'] = _quiet_run([*command, 'login', 'status'], 20).returncode == 0
     _STATUS_CACHE.update(value=result, at=time.monotonic())
     return result
 
@@ -131,36 +183,90 @@ def bridge_command():
     return str(executable), ['-I', '-B', '-m', 'project_watch.studio.agent_bridge']
 
 
-def auto_prompt(project_id, project_name, server_name):
+def auto_prompt(project_id, project_name, server_name, *, collect_only=False):
+    analysis = ('4. 写回新闻与来源；留给已授权的模型生成摘要和分项判断。每条重要动态至少附一条已实际阅读的公开原文、'
+                '逐字摘录、URL、发布日期和真实 read_scope。text 只写摘录，不能写你自己的总结。'
+                '搜索摘要标为 summary，只能搜索到摘要就不要标成正文。保留事件日期与报道日期的区别。'
+                '只补有出处的产业链关系，不提交 brief、company、pages 或 deep。\n'
+                if collect_only else
+                '4. 用同批已读资料提交 brief、company、pages、deep 和 relations。'
+                'brief.summary.text 只写两三句公司结论与意义。搜索次数、打开尝试、失败、过程描述和覆盖说明只写 research_notes。'
+                'pages 按 overview、external、competition、chain、industry、policy、technology 分页给可引用结论；有临床、论文、专利材料时补相应页。'
+                'deep 包含 headline 和 position（supporting/against）、technology（academic/industry/risks）、'
+                'industry（drivers/headwinds）、chain（supporting/against），每项写 summary 和带 refs 的观点。证据不足就明确缺口，不能编造。'
+                'relations 只写有明确证据的上下游、客户、合作对象，并给 basis；以试关注保存。\n')
     return (f'先调用 select_project，project_id={project_id}。\n'
             f'这是 ProjectWatch 按计划自动发起的一轮研究，使用 {server_name} 为“{project_name}”研究并写回。'
             '无人值守：不要向用户提问或等待确认；无法完成的步骤写明缺口后继续。\n'
-            '目标是把时间窗口内与投资判断有关的公开动态找全，并且每条都可核实。宁可多搜，不要只挑几条代表性的。\n'
-            '1. 调用 studio_runtime、project_overview、monitoring_scope 和 current_monitoring_result 读取当前状态与上轮结果。'
+            '目标是交付有依据的公司变化和判断，优先公告、官网、直接客户与可比较竞品。\n'
+            '1. 只调一次 monitoring_round_context 读取版本、监控范围和新闻标识。版本冲突时再读。'
             '时间窗口：有上轮动态时，从上轮最新动态日期前 7 天到今天；首轮取最近 30 天。\n'
-            '2. 先核对公司主体（全称、简称、证券代码、官网）。然后用你的联网搜索与阅读工具逐项搜索，'
-            '每项至少 3 组不同查询（中文为主，必要时英文），整轮不少于 25 次搜索：\n'
+            '2. 核对公司主体、官网和日期，再查会影响判断的方向。有证据缺口才扩查，已有可核对原文则停止重复查询。\n'
             '   a. 公司本身：交易所公告与定期报告、投资者互动平台与业绩说明会、订单与中标、产品与技术发布及延期、'
             '融资与股权变动、控股子公司、高管言论与政府往来、海外业务、监管与诉讼；\n'
-            '   b. 竞争对手：先确定 3 到 5 家主要对手（monitoring_scope 已列出的优先），逐家查窗口内的重要动态；\n'
+            '   b. 竞争对手：优先查监控范围内可比的主要对手，聚焦窗口内的重要动态；\n'
             '   c. 行业与政策：市场数据、政策法规、技术路线进展；\n'
             '   d. 上下游与主要客户；\n'
             '   e. monitoring_scope 里每个关注点的 queries 都执行一遍。\n'
             '   重要事件尽量读原文（公告、官网、权威媒体）。跳过导航页、行情页、聚合首页和与公司无实质关系的泛泛评论。'
             'search_project 只查本机项目，不是网络搜索；没有联网工具时明确报告缺口，不编造结果。\n'
-            '3. 按 submit_monitoring_results 的结构写入 sources、news、company、brief 等。窗口内每个有实质内容的事件写一条 news，'
-            '同一事件的多篇报道合并成一条并引用多个来源；通常应有 15 到 40 条，确实没有那么多时写明搜索了哪些方面。'
+            '3. 用 submit_monitoring_batch 分批写已核验的 news 和所引 sources，不等所有栏目。'
+            '写回需要 expected_version、idempotency_key 和稳定 producer。窗口内每个有实质内容的事件写一条 news，'
+            '同一事件的多篇报道合并成一条并引用多个来源；根据上轮 news 的标题、日期和来源比对，确为同一事件才沿用旧 key。'
             '超过 40 条时分批写入。每条 news 必须填 event_at（事件发生日期，不确定时用最早报道日期）；'
             'summary 只写事实，判断和对投资的含义写在 impact。'
             'importance：major 给可能改变投资判断的事件（定期报告、重大订单或中标、产品路线变化或延期、资本运作、监管处罚、'
-            '对手的重大动作），notable 给值得知道的进展，routine 给例行信息。'
+            '对手且能说清如何影响本公司），notable 给值得知道的进展，routine 给例行信息。'
             '来源附 URL、日期及实际 read_scope，区分事实和判断。保留人的笔记，不将商业数据冒充公开来源。\n'
-            '4. 根据本轮发现，用 update_monitoring_scope 增加或调整关注点，写明 queries、reason、exit_rule；'
+            + analysis +
+            '5. 根据本轮发现，仅在需要时用 update_monitoring_scope 增减关注点，写明 queries、reason、exit_rule；'
             '退出条件满足可标 retired。范围保存不代表已执行搜索。\n'
-            '5. 每次写入先读取最新 config_version，使用稳定的 idempotency_key，写后读取回执与当前结果确认。'
-            '若响应不明，先核对历史和回执，不用新 key 重复写入；有版本冲突重新读取并判断。\n'
+            '6. 保存成功以工具回执 saved=true 为准，直接用回执的 version 和 scope_version 继续。'
+            '若明确拒绝，只补正被拒条目；若结果不明，核对历史与回执，不重发或另起 key。\n'
             '内部材料仅在授权允许时读取；不访问其他项目，不读取密钥，不直接编辑数据库，不运行本机命令。\n'
-            '最后用三到五句话总结：写入了什么、主要变化、缺口，以及搜索/阅读次数。')
+            '最后用两三句说明交付了什么和剩余缺口，重复引用上面已提交的摘要没有必要。')
+
+
+def _tool_receipt(item):
+    result = item.get('result') or {}
+    if not isinstance(result, dict):
+        return {}
+    value = result.get('structured_content') or result.get('structuredContent')
+    if isinstance(value, dict):
+        return value
+    for row in result.get('content') or ():
+        if isinstance(row, dict) and row.get('type') == 'text':
+            with suppress(ValueError, TypeError):
+                value = json.loads(row.get('text', ''))
+                if isinstance(value, dict):
+                    return value
+    return {}
+
+
+@lru_cache(maxsize=48)
+def _finished_trace(path, stamp):
+    counts = Counter()
+    receipts = []
+    cached = None
+    with path.open(encoding='utf-8', errors='replace') as stream:
+        for line in stream:
+            with suppress(ValueError, TypeError, AttributeError):
+                event = json.loads(line)
+                item = event.get('item') or {}
+                if event.get('type') == 'turn.completed':
+                    cached = (event.get('usage') or {}).get('cached_input_tokens')
+                if event.get('type') != 'item.completed':
+                    continue
+                if item.get('type') == 'web_search':
+                    counts['web_searches'] += 1
+                if item.get('type') == 'mcp_tool_call' and item.get('tool') in RESULT_TOOLS:
+                    receipt = _tool_receipt(item)
+                    if item.get('status') == 'completed' and receipt.get('saved') is True:
+                        receipts.append(receipt)
+                    elif item.get('status') == 'failed' or receipt.get('saved') is False:
+                        counts['rejected_writes'] += 1
+    return receipts, {'web_searches': counts['web_searches'], 'rejected_writes': counts['rejected_writes'],
+                      'cached_input_tokens': cached}
 
 
 class Child:
@@ -193,10 +299,12 @@ class Child:
 
 
 class AgentRunner:
-    def __init__(self, service, home):
+    def __init__(self, service, home, settings_store=None, *, hybrid_available=False):
         self.service = service
         self.store = service.store
         self.home = Path(home)
+        self.settings_store = settings_store
+        self.hybrid_available = hybrid_available
         self._wake = threading.Event()
         self._lock = threading.Lock()
         self._child = None
@@ -216,19 +324,51 @@ class AgentRunner:
         except ValueError:
             value = {}
         return {'enabled': bool(value.get('enabled')), 'connection_id': value.get('connection_id'),
-                'cadence_days': int(value.get('cadence_days') or 7), 'enabled_at': value.get('enabled_at')}
+                'cadence_days': int(value.get('cadence_days') or 7), 'enabled_at': value.get('enabled_at'),
+                'analysis_binding': value.get('analysis_binding') or ''}
 
     def _save_settings(self, project_id, value):
         self.store.set_state('agent_auto:' + project_id, json.dumps(value))
 
     def runs(self, project_id, limit=5):
         with closing(self.store._connect()) as db:
-            return [dict(r) for r in db.execute(
+            rows = [dict(r) for r in db.execute(
                 'SELECT id,trigger,status,created_at,started_at,finished_at,summary,error,input_tokens,output_tokens '
                 'FROM studio_agent_runs WHERE project_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?', (project_id, limit))]
+            from project_watch.studio.agent_analysis import PREFIX
+            from project_watch.studio.analyze_job import RESULT
+            from project_watch.studio.execution import JobExecution
+
+            for row in rows:
+                job = db.execute('SELECT id,status FROM studio_jobs WHERE project_id=? AND input_version=?',
+                                 (project_id, PREFIX + row['id'])).fetchone()
+                row['analysis'] = None
+                if job:
+                    result = JobExecution(self.store, {'id': job['id']}).read_checkpoint(RESULT, db=db) or {}
+                    row['analysis'] = {'status': job['status'], 'outcome': result.get('status'),
+                                       'pages': result.get('pages', []), 'judgments': result.get('published', [])}
+        from project_watch.studio.agent_results import round_delivery
+
+        for row in rows:
+            path = self.home/'agent-runs'/row['id']/'events.jsonl'
+            receipts, trace = [], None
+            if row['status'] not in ACTIVE:
+                with suppress(OSError):
+                    receipts, trace = _finished_trace(path, path.stat().st_mtime_ns)
+            row['delivery'] = round_delivery(self.store, project_id, receipts) if row['status'] not in ACTIVE else None
+            row['trace'] = trace
+        return rows
 
     def view(self, project_id):
         settings = self.settings(project_id)
+        binding = settings.pop('analysis_binding')
+        settings['analyze_with_model'] = bool(binding)
+        target = model = None
+        if self.hybrid_available and self.settings_store:
+            with suppress(SettingsUnavailable):
+                model = self.settings_store.load().model
+                target = self.analysis_target(model)
+        settings['analyze_with_glm'] = bool(target and target['binding'] == binding and is_legacy_glm(model))
         runs = self.runs(project_id)
         last = next((r for r in runs if r['status'] not in ACTIVE), None)
         next_at = None
@@ -236,7 +376,9 @@ class AgentRunner:
             # From the latest run or from switching on, whichever is later: switching on never starts a run by itself.
             starts = [_utc(t) for t in (runs[0]['created_at'] if runs else None, settings['enabled_at']) if t]
             next_at = (max(starts) + timedelta(days=settings['cadence_days'])).isoformat() if starts else None
-        return {**settings, 'runs': runs, 'active': next((r for r in runs if r['status'] in ACTIVE), None),
+        return {**settings, 'hybrid_available': self.hybrid_available, 'analysis_target': target,
+                'analysis_needs_authorization': bool(binding and (not target or target['binding'] != binding)),
+                'runs': runs, 'active': next((r for r in runs if r['status'] in ACTIVE), None),
                 'last': last, 'next_at': next_at}
 
     def connection(self, connection_id):
@@ -252,7 +394,21 @@ class AgentRunner:
             raise HTTPException(409, '这个连接不是本机 ProjectWatch 的 Codex 连接')
         return path, config
 
+    def analysis_target(self, model):
+        from project_watch.studio.agent_analysis import approved_binding
+
+        binding = approved_binding(model) if self.hybrid_available else ''
+        return {'binding': binding, 'name': model.model, 'host': urlsplit(model.base_url).netloc} if binding else None
+
     def configure(self, project_id, body: AutoSettings):
+        # A concurrent schedule change must not write back a revoked analysis binding.
+        with self._lock:
+            self._configure(project_id, body)
+        if body.enabled and body.run_now:
+            self.enqueue(project_id, 'created')
+        return self.view(project_id)
+
+    def _configure(self, project_id, body: AutoSettings):
         project = self.service.project(project_id)
         if project.get('execution_mode') != 'agent':
             raise HTTPException(409, '只有 Agent 项目可以由 Codex 自动研究')
@@ -267,11 +423,28 @@ class AgentRunner:
             if project_id not in (config.get('projects') or {}):
                 raise HTTPException(409, '先把项目授权给已连接的 Codex')
         enabled_at = (current['enabled_at'] or now() if current['enabled'] else now()) if body.enabled else None
+        binding = current['analysis_binding']
+        if body.analyze_with_model is not None and body.analyze_with_glm is not None:
+            raise HTTPException(422, '分析开关只能提交一个')
+        analyze = body.analyze_with_model if body.analyze_with_model is not None else body.analyze_with_glm
+        if analyze is False:
+            binding = ''
+        elif analyze:
+            if not self.hybrid_available:
+                raise HTTPException(409, '当前版本缺少模型分析组件')
+            model = self.settings_store.load().model if self.settings_store else None
+            target = self.analysis_target(model) if model else None
+            if not target:
+                raise HTTPException(409, '请先在设置配置可用的分析模型')
+            if body.analyze_with_model:
+                if body.expected_analysis_binding != target['binding']:
+                    raise HTTPException(409, '模型配置已变更，请重新确认授权')
+            elif not is_legacy_glm(model):
+                raise HTTPException(409, '请在新版页面确认分析模型')
+            binding = target['binding']
         self._save_settings(project_id, {'enabled': body.enabled, 'connection_id': connection_id,
-                                         'cadence_days': body.cadence_days, 'enabled_at': enabled_at})
-        if body.enabled and body.run_now:
-            self.enqueue(project_id, 'created')
-        return self.view(project_id)
+                                         'cadence_days': body.cadence_days, 'enabled_at': enabled_at,
+                                         'analysis_binding': binding})
 
     def enqueue(self, project_id, trigger):
         settings = self.settings(project_id)
@@ -280,6 +453,9 @@ class AgentRunner:
         if self.service.project(project_id).get('status') == 'removed':
             raise HTTPException(409, '项目已移出关注')
         with self._lock, closing(self.store._connect()) as db, db:
+            if db.execute("SELECT 1 FROM studio_jobs WHERE project_id=? AND input_version LIKE 'agent-analysis:%' "
+                          "AND status IN ('queued','running')", (project_id,)).fetchone():
+                raise HTTPException(409, '分析模型正在整理本轮资料')
             if db.execute(f"SELECT 1 FROM studio_agent_runs WHERE project_id=? AND status IN {ACTIVE}",
                           (project_id,)).fetchone():
                 raise HTTPException(409, 'Codex 正在研究这个项目')
@@ -302,11 +478,15 @@ class AgentRunner:
             # Results written before the stop stay; the outcome of the rest is unknown.
             self._interrupt(run_id, '已停止；停止前可能已写回部分结果')
 
-    def _finish(self, run_id, status, **fields):
+    def _finish(self, run_id, status, *, review_binding='', receipts=(), **fields):
         columns = ['status=?', 'finished_at=?'] + [f'{k}=?' for k in fields]
-        with closing(self.store._connect()) as db, db:
-            db.execute(f"UPDATE studio_agent_runs SET {','.join(columns)} WHERE id=? AND status='running'",
-                       (status, now(), *fields.values(), run_id))
+        with self._lock, closing(self.store._connect()) as db, db:
+            changed = db.execute(f"UPDATE studio_agent_runs SET {','.join(columns)} WHERE id=? AND status='running'",
+                                 (status, now(), *fields.values(), run_id)).rowcount
+            if changed and status == 'done' and review_binding and run_id not in self._stopping and not self._closing.is_set():
+                from project_watch.studio.agent_analysis import schedule
+
+                schedule(self.store, db, run_id, receipts, review_binding)
 
     # ---- scheduling -------------------------------------------------------------
     def schedule_due(self):
@@ -353,7 +533,8 @@ class AgentRunner:
         grants = {g['id']: g for g in self.service.list_grants(project_id)}
         grant = grants.get(entry.get('grant_id'))
         if not grant or grant['revoked_at']:
-            self._save_settings(project_id, {**self.settings(project_id), 'enabled': False})
+            with self._lock:
+                self._save_settings(project_id, {**self.settings(project_id), 'enabled': False})
             raise RuntimeError('授权已撤销，已关闭自动研究')
         if grant['expires_at'] <= time.time() and not renew:
             raise RuntimeError('授权已过期，请重新授权')
@@ -376,9 +557,15 @@ class AgentRunner:
 
     def _execute(self, run):
         run_id, project_id = run['id'], run['project_id']
-        command = locate_codex()
-        if not command:
+        from project_watch.studio.agent_analysis import approved_binding
+
+        binding = self.settings(project_id)['analysis_binding']
+        if binding and (not self.settings_store or binding != approved_binding(self.settings_store.load().model)):
+            return self._finish(run_id, 'failed', error='分析模型已变更，请重新授权')
+        located = locate_codex()
+        if not located:
             return self._finish(run_id, 'failed', error='未找到本机 Codex CLI')
+        command, _ = located
         try:
             project = self.service.project(project_id)
             if project.get('status') == 'removed':
@@ -406,7 +593,7 @@ class AgentRunner:
                 '-c', f'{prefix}.env={{PROJECT_WATCH_AGENT_CONFIG={json.dumps(str(path.resolve()))}}}',
                 # Only this server's tools, which the project grant already limits, run without a prompt.
                 '-c', f'{prefix}.default_tools_approval_mode="approve"',
-                auto_prompt(project_id, project['name'], name)]
+                auto_prompt(project_id, project['name'], name, collect_only=bool(binding))]
         status, code, error = 'unknown', None, ''
         with open(folder / 'events.jsonl', 'wb') as log:
             try:
@@ -428,7 +615,7 @@ class AgentRunner:
                 with self._lock:
                     self._child = None
                 child.close()
-        summary, usage, lines, wrote, attempted = '', {}, [], 0, 0
+        summary, usage, lines, receipts, attempted = '', {}, [], [], 0
         with suppress(OSError):
             summary = (folder / 'last.txt').read_text(encoding='utf-8')[:4000].strip()
         with suppress(OSError):
@@ -443,8 +630,9 @@ class AgentRunner:
                         and item.get('tool') in WRITE_TOOLS):
                     attempted += 1
                 if (event.get('type') == 'item.completed' and item.get('type') == 'mcp_tool_call'
-                        and item.get('tool') in WRITE_TOOLS and item.get('status') == 'completed'):
-                    wrote += 1
+                        and item.get('tool') in RESULT_TOOLS and item.get('status') == 'completed'
+                        and _tool_receipt(item).get('saved') is True):
+                    receipts.append(_tool_receipt(item))
                 if event.get('type') == 'turn.completed':
                     usage = event.get('usage') or {}
                 elif event.get('type') in ('error', 'turn.failed'):
@@ -452,7 +640,7 @@ class AgentRunner:
         reason = self._stopping.get(run_id) or ('ProjectWatch 退出时停止；可能已写回部分结果' if self._closing.is_set() else '')
         if reason and status != 'done':
             status, error = 'unknown', reason
-        if status == 'done' and not wrote:
+        if status == 'done' and not receipts:
             # Codex finished without a confirmed write: never report that as a completed round. A write that was
             # sent but not confirmed may still have been saved, so its outcome is unknown rather than failed.
             status, error = (('unknown', '写回结果未确认，请查看项目记录') if attempted
@@ -460,6 +648,7 @@ class AgentRunner:
         if status == 'failed' and not error:
             error = (next((line for line in reversed(lines) if line.strip()), '') or f'Codex 退出码 {code}')[-300:]
         self._finish(run_id, status, exit_code=code, summary=summary, error=error,
+                     review_binding=binding, receipts=receipts,
                      input_tokens=usage.get('input_tokens'), output_tokens=usage.get('output_tokens'))
 
     # ---- lifecycle --------------------------------------------------------------------

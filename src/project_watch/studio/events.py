@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from urllib.parse import urlsplit
 
 MERGE_SIMILARITY = 0.5
 ASK_SIMILARITY = 0.22
@@ -28,6 +29,46 @@ MARKET_APPROVAL = re.compile(r'获批上市|批准上市|上市获批|获得.{0,
 _QUARTER = re.compile(r'(20\d{2})\s*(?:年\s*第?([一二三四1234])\s*季度?|[-\s年]*Q([1-4]))', re.I)
 _HALF = re.compile(r'(20\d{2})\s*(?:年\s*([上下])半年|[-\s年]*H([12]))', re.I)
 _QUANTITY = re.compile(r'(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万|百万|千万|亿)?\s*(台|颗|件|支|套)')
+_PERIODIC_FILING = re.compile(r'^([一-龥a-zA-Z0-9 ·（）()]{2,80}?)(20\d{2})\s*年\s*'
+                              r'(年度|半年度|第[一二三四1234]季度)报告$')
+_FILING_REPRINT = re.compile(r'^(?:股市必读[:：])?([^《》:：]{2,36}?)(?:新?发布|首次披露|披露)《([^《》]+)》$')
+_QUOTE_TITLE = re.compile(r'^.{1,40}[（(](?:sh|sz|bj|hk)\d{5,6}[）)](?:行情(?:走势)?)?$', re.I)
+
+
+def periodic_filing(title):
+    """Only explicit document titles. Commentary about quarterly earnings remains separate."""
+    title = clean_headline(title).strip().replace(' ', '')
+    reprint = _FILING_REPRINT.fullmatch(title)
+    lead, sep, candidate = title.rpartition('：')
+    if not sep:
+        lead, sep, candidate = title.rpartition(':')
+    if reprint:
+        lead, candidate = reprint.groups()
+    match = _PERIODIC_FILING.fullmatch(candidate)
+    if not match:
+        return None
+    issuer, year, period = match.groups()
+    identity, lead = normalize(issuer), normalize(lead)
+    if lead and (len(lead) < 2 or not identity.startswith(lead)):
+        # A company short name in an exchange title may be embedded, for
+        # example "示例科技：北京示例技术科技股份有限公司…". It still has to
+        # be a compact name assembled from the issuer's own characters.
+        legal = re.sub(r'(股份)?有限公司$', '', identity)
+        if (len(lead) > 8 or not lead.endswith(('科技', '股份', '集团', '电子'))
+                or not re.search('.*'.join(map(re.escape, lead)), legal)):
+            return None
+    return identity, year, period.translate(str.maketrans('一二三四', '1234'))
+
+
+def quote_page(title, url):
+    """Market data landing pages can quote an old filing without reporting a new event."""
+    if not _QUOTE_TITLE.fullmatch(clean_headline(title).strip()):
+        return False
+    try:
+        path = urlsplit(url or '').path.lower()
+    except ValueError:
+        return False
+    return path.rstrip('/') == '/stock' or path.startswith('/quotes/')
 
 
 def scope_dimensions(text: str) -> dict[str, set[str]]:
@@ -112,9 +153,12 @@ def lookback_days(items: list[dict]) -> int:
                                    for i in items) else 21
 
 
-def earliest_window(items: list[dict]) -> str | None:
+def earliest_window(items: list[dict], *, filings=False) -> str | None:
     """Start of the window the oldest dated report can still match (an old story reported again)."""
     dated = [t for t in (parse_time(i.get('published_at')) for i in items) if t]
+    if filings:
+        dated.extend(datetime(int(f[1]), 1, 1, tzinfo=UTC)
+                     for i in items if (f := periodic_filing(i['title'])))
     return (min(dated) - WINDOW).isoformat() if dated else None
 
 
@@ -299,9 +343,9 @@ def confirmation_supported(result: dict, title_a: str, title_b: str) -> bool:
     return identity_supported(title_a, title_b, result)
 
 
-def conflicting(a: str, b: str) -> bool:
+def conflicting(a: str, b: str, *, actor=True) -> bool:
     actor_a, actor_b = _actor(a), _actor(b)
-    if actor_a and actor_b and not same_actor(actor_a, actor_b):
+    if actor and actor_a and actor_b and not same_actor(actor_a, actor_b):
         return True
     da, db = scope_dimensions(a), scope_dimensions(b)
     # Forecast vs reported separates figures; a "计划" in prose about one deal does not.
@@ -360,15 +404,19 @@ class Group:
     """A candidate event: either an existing stored event or a new one being built."""
 
     def __init__(self, *, category: str, titles: list[str], when: str | None,
-                 event_id: str | None = None, evidence: list[str] | None = None) -> None:
+                 event_id: str | None = None, evidence: list[str] | None = None, filings=True) -> None:
         self.category = category
         self.titles = titles
         self.when = when
         self.event_id = event_id
         self.items: list[dict] = []
         self.evidence = list(evidence if evidence is not None else titles)
+        self.filings = filings
 
     def score(self, item: dict) -> float:
+        filing = periodic_filing(item['title']) if self.filings else None
+        if filing and any(periodic_filing(title) == filing for title in self.titles):
+            return 1.0
         text = ' '.join([item['title'], item.get('summary') or ''])
         incoming = _sales_key(text)
         if incoming and any(_sales_key(t) == incoming for t in self.evidence):
@@ -387,9 +435,12 @@ class Group:
         incoming = _sales_key(text)
         same_sales = incoming and any(_sales_key(t) == incoming for t in self.evidence)
         ta, tb = parse_time(item_time(item)), parse_time(self.when)
-        timely = close_in_time(item_time(item), self.when) or (same_sales and ta and tb and abs(ta-tb) <= SALES_WINDOW)
+        filing = periodic_filing(item['title']) if self.filings else None
+        same_filing = filing and all(periodic_filing(title) == filing for title in self.titles)
+        timely = same_filing or close_in_time(item_time(item), self.when) or (
+            same_sales and ta and tb and abs(ta-tb) <= SALES_WINDOW)
         return (item["category"] == self.category and timely
-                and not any(conflicting(text, t) for t in self.evidence))
+                and not any(conflicting(text, t, actor=not same_filing) for t in self.evidence))
 
     def admits(self, item: dict, proofs=()) -> bool:
         """Every target member needs its own identity support; no transitive guesses.
@@ -400,6 +451,9 @@ class Group:
         """
         if not self.accepts(item):
             return False
+        filing = periodic_filing(item['title']) if self.filings else None
+        if filing and all(periodic_filing(title) == filing for title in self.titles):
+            return True
         stages = event_stages(item['title'])
         if (any(same_report(item['title'], title) for title in self.titles)
                 and all(event_stages(title) == stages for title in self.titles)):
@@ -421,11 +475,11 @@ def item_time(item: dict) -> str | None:
     return item.get("published_at") or item.get("collected_at")
 
 
-def plan_groups(new_items: list[dict], existing: list[dict]) -> tuple[list[Group], list[tuple[dict, Group]]]:
+def plan_groups(new_items: list[dict], existing: list[dict], *, filings=True) -> tuple[list[Group], list[tuple[dict, Group]]]:
     """Return groups (existing ones carry event_id) and ambiguous (item, group) pairs."""
     groups = [Group(category=e["category"], when=e.get("event_at") or e.get("created_at"),
                     titles=[e["title"], *[t for t in (e.get("item_titles") or "").split("\x1f") if t]],
-                    event_id=e["id"], evidence=[e["title"] + " " + (e.get("summary") or ""),
+                    event_id=e["id"], filings=filings, evidence=[e["title"] + " " + (e.get("summary") or ""),
                     *[t for t in (e.get("item_evidence") or e.get("item_titles") or "").split("\x1f") if t]])
               for e in existing]
     ambiguous: list[tuple[dict, Group]] = []
@@ -435,7 +489,7 @@ def plan_groups(new_items: list[dict], existing: list[dict]) -> tuple[list[Group
         if best is not None and best.admits(item):
             best.add(item)
             continue
-        group = Group(category=item["category"], titles=[], when=item_time(item))
+        group = Group(category=item["category"], titles=[], when=item_time(item), filings=filings)
         group.add(item)
         groups.append(group)
         ask_score, asked = max(((g.ask_score(item), g) for g in accepted), key=lambda c: c[0], default=(0.0, None))
@@ -463,7 +517,19 @@ def news_date_sql(alias: str = '') -> str:
     prefix = alias + '.' if alias else ''
     owner = prefix + 'id' if alias else 'studio_events.id'
     raw = f"COALESCE(NULLIF({prefix}event_at,''), (SELECT max(ai.published_at) FROM studio_items ai WHERE ai.event_id={owner} AND ai.key LIKE 'agent:%'))"
-    return (f"CASE WHEN length(substr({raw},1,10))=10 "
+    quote_only = (f"EXISTS (SELECT 1 FROM studio_items qi WHERE qi.event_id={owner}"
+                  " AND studio_quote_page(qi.title,qi.url)) AND NOT EXISTS"
+                  f" (SELECT 1 FROM studio_items qi WHERE qi.event_id={owner}"
+                  " AND NOT studio_quote_page(qi.title,qi.url))")
+    parent = alias or 'studio_events'
+    filing = f'studio_periodic_filing({parent}.title)'
+    duplicate = (f"CASE WHEN {filing} IS NOT NULL THEN EXISTS (SELECT 1 FROM studio_events old_filing "
+                 f"WHERE old_filing.project_id={parent}.project_id AND old_filing.status!='dismissed' "
+                 f"AND studio_periodic_filing(old_filing.title)={filing} "
+                 f"AND (julianday(old_filing.event_at)<julianday({parent}.event_at) OR "
+                 f"(julianday(old_filing.event_at)=julianday({parent}.event_at) AND old_filing.id<{owner}))) "
+                 "ELSE 0 END")
+    return (f"CASE WHEN NOT ({quote_only}) AND NOT ({duplicate}) AND length(substr({raw},1,10))=10 "
             f"AND date(substr({raw},1,10),'+0 days')=substr({raw},1,10) "
             f"AND julianday({raw}) IS NOT NULL THEN {raw} END")
 

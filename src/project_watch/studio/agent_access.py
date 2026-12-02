@@ -148,13 +148,33 @@ def attach_agent_routes(app: FastAPI, service: StudioApplication) -> None:
         return service.authorize(token, project_id, "read")["allow_internal"]
 
     from project_watch.studio import agent_results
-    from project_watch.studio.agent_result_contracts import MonitoringResults
+    from project_watch.studio.agent_result_contracts import MonitoringResults, draft_submission
 
     @app.post('/api/studio/agent/projects/{project_id}/results', status_code=201)
     def submit_results(project_id: str, body: MonitoringResults, request: Request):
         token = scoped(request, project_id, 'write')
         try:
-            return agent_results.submit(service, project_id, body, token)
+            return agent_results.submit(service, project_id, body, token, plan=app.state.studio_pipeline.monitoring_plan)
+        except ValueError as exc:
+            if isinstance(exc, (AccessDenied, VersionConflict, ProjectMissing)):
+                raise
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post('/api/studio/agent/projects/{project_id}/results/draft')
+    def submit_draft(project_id: str, body: dict, request: Request):
+        token = scoped(request, project_id, 'write')
+        if len(agent_results._json(body).encode()) > 512000:
+            raise HTTPException(422, 'split the submitted batch; payload exceeds 512 KiB')
+        prepared, rejected, relation_indices = draft_submission(body)
+        if prepared is None:
+            return {'instance_id': service.instance_id, 'schema_version': 1, 'project_id': project_id,
+                    'saved': False, 'rejected': rejected}
+        from project_watch.studio.store import digest
+
+        try:
+            return agent_results.submit(service, project_id, prepared, token, plan=app.state.studio_pipeline.monitoring_plan,
+                                        draft_hash=digest(['agent-draft-v1', body]), rejected=rejected,
+                                        relation_indices=relation_indices)
         except ValueError as exc:
             if isinstance(exc, (AccessDenied, VersionConflict, ProjectMissing)):
                 raise
@@ -171,6 +191,12 @@ def attach_agent_routes(app: FastAPI, service: StudioApplication) -> None:
         internal = evidence_scope(request, project_id)
         return {'record':agent_results.current(service.store, project_id, include_internal=internal),
                 'instance_id':service.instance_id,'schema_version':1,'project_id':project_id}
+
+    @app.get('/api/studio/agent/projects/{project_id}/results/context')
+    def context(project_id: str, request: Request):
+        evidence_scope(request, project_id)
+        return {'news': agent_results.recent_news_context(service.store, project_id),
+                'instance_id': service.instance_id, 'schema_version': 1, 'project_id': project_id}
 
     def submit_source(project_id, filename, stream, expected_version, idempotency_key, token):
         try:

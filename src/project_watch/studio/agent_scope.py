@@ -59,7 +59,8 @@ def write_scope(service, plan, project_id, body, token):
         version = db.execute('SELECT config_version FROM studio_projects WHERE project_id=?', (project_id,)).fetchone()[0]
         result = {'instance_id': service.instance_id, 'schema_version': 1, 'project_id': project_id,
                   'operation_id': uuid.uuid4().hex, 'saved': True, 'version': version,
-                  'watch_id': item['id'], 'job_status': 'not_requested', 'actor': actor}
+                  'watch_id': item['id'], 'job_status': 'not_requested', 'actor': actor,
+                  'scope_version': scope_version(db, project_id, grant['allow_internal'])}
         db.execute('INSERT INTO studio_operations VALUES (?,?,?,?,?,?,?,?)',
                    (result['operation_id'], project_id, service.instance_id, actor, body.idempotency_key,
                     payload_hash, json.dumps(result), now()))

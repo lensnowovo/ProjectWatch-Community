@@ -86,6 +86,8 @@ class EvidenceStore:
         # Hash stored text/coordinates and disclosure/provenance together. A new
         # OCR method or changed metadata never silently mutates an old quote.
         record = evidence.model_dump(mode="json")
+        if record['source_metadata'] is None:
+            del record['source_metadata']  # Preserve previous evidence hashes and immutable record shapes.
         digest = hashlib.sha256(_json({k: v for k, v in record.items()
                                       if k not in ("project_id", "source_key", "extraction_version")}).encode()).hexdigest()
         def write(connection):

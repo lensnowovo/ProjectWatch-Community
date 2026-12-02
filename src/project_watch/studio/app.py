@@ -16,6 +16,7 @@ from fastapi import FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from project_watch.domain import normalized_project_name
 from project_watch.local_ocr import ocr_capabilities
 from project_watch.static_files import ProductStaticFiles
 from project_watch.studio import digest as dg
@@ -30,7 +31,7 @@ from project_watch.studio.public_profile import company_trials
 from project_watch.studio.resolve import resolve_company
 from project_watch.studio.settings import SearchConfig, SettingsStore, SettingsUnavailable
 from project_watch.studio.sources import Collectors
-from project_watch.studio.store import StudioStore, shared_reads
+from project_watch.studio.store import StudioStore, now, shared_reads
 from project_watch.studio.store import digest as state_digest
 
 WEB_ROOT = Path(__file__).resolve().parent.parent / "web"
@@ -80,6 +81,8 @@ class ProjectCreate(CompanyNameIntent):
     execution_mode: Literal['api', 'agent'] = 'api'
     entity: Entity
     consent: bool
+    new_project_only: bool = False
+    attachment_analysis_binding: str = Field(default="", max_length=128)
     draft_ids: list[str] = Field(default_factory=list, max_length=10)
     watchpoints: list[Annotated[str, Field(min_length=2, max_length=200)]] = Field(default_factory=list, max_length=3)
 
@@ -130,8 +133,10 @@ def attach_studio(app: FastAPI, *, data_dir: Path, start_worker: bool) -> None:
 
     @app.exception_handler(OperationBlocked)
     async def operation_blocked(_request, exc):
-        return JSONResponse(status_code=409, content={"code": "operation_held",
-            "detail": str(exc), "operation_id": exc.operation_id, "operation_status": exc.status})
+        not_sent = exc.status == 'not_sent'
+        return JSONResponse(status_code=503 if not_sent else 409,
+            content={"code": "connection_not_sent" if not_sent else "operation_held",
+                     "detail": str(exc), "operation_id": exc.operation_id, "operation_status": exc.status})
 
     worker_state = app.state.intake_worker
     repository = worker_state.repository
@@ -197,7 +202,8 @@ def attach_studio(app: FastAPI, *, data_dir: Path, start_worker: bool) -> None:
     attach_agent_routes(app, application)
     from project_watch.studio import agent_runs
 
-    agent_runner = agent_runs.AgentRunner(application, data_dir)
+    agent_runner = agent_runs.AgentRunner(application, data_dir, settings_store,
+                                          hybrid_available=pipeline.insight_generator is not None)
     agent_runs.attach(app, application, agent_runner)
     app.state.agent_runner = agent_runner
     drafts: dict[str, dict] = {}
@@ -269,14 +275,25 @@ def attach_studio(app: FastAPI, *, data_dir: Path, start_worker: bool) -> None:
                                      'message': '未安装投资分析扩展；基础监控仍可使用。'})
 
     # ------------------------------------------------------------- settings
+    def settings_view(settings):
+        from project_watch.studio.materials import model_binding
+
+        result = SettingsStore.public_view(settings)
+        result['attachment_analysis_binding'] = model_binding(settings.model)
+        result['hybrid_supported'] = agent_runner.hybrid_available
+        result['hybrid_model_target'] = agent_runner.analysis_target(settings.model)
+        result['hybrid_model_ready'] = bool(result['hybrid_model_target'] and agent_runs.is_legacy_glm(settings.model))
+        result['hybrid_collector'] = 'codex' if agent_runner.hybrid_available else None
+        return result
+
     @app.get("/api/studio/settings")
     def get_settings():
-        return SettingsStore.public_view(settings_store.load())
+        return settings_view(settings_store.load())
 
     @app.put("/api/studio/settings")
     def put_settings(body: dict):
         try:
-            return SettingsStore.public_view(settings_store.update(body))
+            return settings_view(settings_store.update(body))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
@@ -604,10 +621,15 @@ def attach_studio(app: FastAPI, *, data_dir: Path, start_worker: bool) -> None:
                                        http=http, registry=_settings.registry)
             except ModelError as exc:
                 raise HTTPException(502, str(exc)) from exc
-        return run_direct('resolve', {'name': name, 'bp': bp_text}, config, execute, response)
+        # A failed paid subrequest may be caught inside the resolver. Even if it
+        # returned candidates, a held receipt must stop the submit before creation.
+        return run_direct('resolve', {'name': name, 'bp': bp_text}, config, execute, response,
+                          commit=lambda result, _db: result)
 
     @app.post("/api/studio/projects", status_code=201)
     def create_project(body: ProjectCreate, response: Response):
+        from project_watch.studio.materials import model_binding
+
         if not body.consent:
             raise HTTPException(422, "需要确认授权后才能启动监控")
         entity = body.entity.model_dump()
@@ -626,6 +648,17 @@ def attach_studio(app: FastAPI, *, data_dir: Path, start_worker: bool) -> None:
             return build_watchpoints(llm, entity, points)
 
         def commit(specs, db):
+            attachment_binding = body.attachment_analysis_binding if body.execution_mode == 'api' else ''
+            if body.new_project_only:
+                display_key = normalized_project_name(display).casefold()
+                legal_key = normalized_project_name(entity['legal_name']).casefold()
+                same_display = db.execute('SELECT 1 FROM projects WHERE name_key IN (?, ?)',
+                                          (display_key, legal_key)).fetchone()
+                if same_display or any(" ".join(row[0].split()).casefold() == legal_key for row in
+                                       db.execute('SELECT legal_name FROM studio_projects')):
+                    raise HTTPException(409, '同名项目已存在，请从项目组合打开')
+                if attachments and attachment_binding and attachment_binding != model_binding(settings_store.load().model):
+                    raise HTTPException(409, '附件的分析服务已更改，请重新确认。')
             project = repository.create_project(display, db=db)
             existing = db.execute('SELECT execution_mode FROM studio_projects WHERE project_id=?', (project.id,)).fetchone()
             if existing and (body.execution_mode == 'agent' or existing[0] == 'agent'):
@@ -633,29 +666,39 @@ def attach_studio(app: FastAPI, *, data_dir: Path, start_worker: bool) -> None:
             store.upsert_project(project.id, entity, consent=True, db=db)
             if body.execution_mode == 'agent':
                 db.execute("UPDATE studio_projects SET execution_mode='agent',status='paused' WHERE project_id=?", (project.id,))
-            pipeline.objects.confirm_subject_identity(project.id, entity['legal_name'],
-                body.confirmed_company_names, db=db)
+            if (body.new_project_only and body.execution_mode == 'api' and entity['entity_source'] == 'manual'
+                    and body.confirmed_company_names is None):
+                pipeline.objects.ensure_subject(project.id, db=db)
+            else:
+                pipeline.objects.confirm_subject_identity(project.id, entity['legal_name'],
+                    body.confirmed_company_names, db=db)
             for text, spec in zip(points, specs, strict=True):
                 pipeline.monitor.add_watchpoint(project.id, text, spec['label'], spec['queries'], spec['criteria'], True, db=db)
             for stored in attachments:
                 source = repository.add_source(project.id, kind="document",
                                                reference=stored.display_name,
                                                content_sha256=stored.sha256, db=db)
+                if body.new_project_only:
+                    db.execute("INSERT OR IGNORE INTO studio_source_permissions VALUES (?,?,?,?,?)",
+                               (source.id, project.id, attachment_binding, 'local_web', now()))
                 repository.enqueue_intake(project.id, source.id, db=db)
             spine.request_round(store, project.id, 'created', db=db)
             return {'id': project.id}
 
         try:
-            if body.execution_mode == 'agent':
+            if body.execution_mode == 'agent' or body.new_project_only:
                 if len(attachments) != len(body.draft_ids):
                     raise HTTPException(404, '上传的文件已过期，请重新上传')
                 if points:
-                    raise HTTPException(422, '请连接 Agent 后设置监控范围')
+                    message = ('请连接 Agent 后设置监控范围' if body.execution_mode == 'agent'
+                               else '请在建立项目后添加关注点')
+                    raise HTTPException(422, message)
                 with closing(store._connect()) as db, db:
                     db.execute('BEGIN IMMEDIATE')
                     result = commit([], db)
                 return project_or_404(result['id'])
-            result = run_direct('create_project', body.model_dump(), config, prepare, response, commit=commit)
+            result = run_direct('create_project', body.model_dump(exclude={'new_project_only', 'attachment_analysis_binding'}),
+                                config, prepare, response, commit=commit)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return project_or_404(result['id'])
@@ -700,7 +743,7 @@ def attach_studio(app: FastAPI, *, data_dir: Path, start_worker: bool) -> None:
                                  (project_id,)).fetchone()
         intake = sorted((j.source_id, j.status) for j in repository.list_intake(project_id))
         state = [[list(r) for r in jobs], list(items), [list(r) for r in heads], list(updated or ()), intake,
-                 studio_worker.runtime_state(), worker_state.runtime_state()]
+                 store.event_revision(project_id), studio_worker.runtime_state(), worker_state.runtime_state()]
         return {"revision": state_digest(state)}
 
     @app.get("/api/studio/projects/{project_id}")
@@ -745,6 +788,7 @@ def attach_studio(app: FastAPI, *, data_dir: Path, start_worker: bool) -> None:
             "capabilities": {"insight_generation": pipeline.insight_generator is not None,
                              "insight_projections": pipeline.insight_available},
             "monitoring_progress": read_progress(store, project_id),
+            "event_revision": store.event_revision(project_id),
             "profile": store.get_profile(project_id),
             "public_profile": store.get_public_profile(project_id),
             "trials": company_trials(project, store.list_items(project_id=project_id, category="trial", limit=100)),

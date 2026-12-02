@@ -15,6 +15,13 @@ class EvidencePart(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
 
 
+class PublicSourceMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    title: str = Field(max_length=300)
+    url: str = Field(max_length=2000)
+    published_at: str | None = None
+
+
 class EvidenceInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     project_id: str = Field(min_length=1, max_length=100)
@@ -29,6 +36,7 @@ class EvidenceInput(BaseModel):
     propagation_family: str = Field(default="", max_length=100)
     family_basis: Literal["exact_text", "source_only", "unknown"] = "unknown"
     parts: tuple[EvidencePart, ...] = Field(min_length=1)
+    source_metadata: PublicSourceMetadata | None = None
 
     @model_validator(mode="after")
     def authentic_scope(self):

@@ -25,7 +25,8 @@ if mode == 'unconfirmed':
     print(json.dumps({'type': 'item.started', 'item': {'type': 'mcp_tool_call', 'tool': 'submit_monitoring_results'}}), flush=True)
     print(json.dumps({'type': 'item.completed', 'item': {'type': 'mcp_tool_call', 'tool': 'submit_monitoring_results', 'status': 'failed'}}), flush=True)
 elif mode != 'nowrite':
-    print(json.dumps({'type': 'item.completed', 'item': {'type': 'mcp_tool_call', 'tool': 'submit_monitoring_results', 'status': 'completed'}}), flush=True)
+    print(json.dumps({'type': 'item.completed', 'item': {'type': 'mcp_tool_call', 'tool': 'submit_monitoring_results', 'status': 'completed',
+                                                        'result': {'structured_content': {'saved': True}}}}), flush=True)
 print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1200, 'output_tokens': 34}}), flush=True)
 with open(args[args.index('-o') + 1], 'w', encoding='utf-8') as stream:
     stream.write('写入 2 条新闻。')

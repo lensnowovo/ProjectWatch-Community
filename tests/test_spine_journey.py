@@ -106,6 +106,11 @@ def test_one_update_reaches_sections_events_and_report(env):
     work(pipeline, 'collect')
     analysis = work(pipeline, 'analyze')
     result = analysis.read_checkpoint(analyze_job.RESULT)
+    from project_watch.studio import shared_public_facts
+
+    shared = analysis.read_checkpoint(shared_public_facts.RESULT)
+    assert shared and shared['judgments_covered'] and shared['pages_covered']
+    assert _state['shared_extractions'] == _state['extractions'] and not _state.get('page_extractions')
     # 公司本体 is retired for new analyses: never drafted, never reported as kept for lack of material.
     assert result['status'] == 'partial' and set(result['published']) == {'chain'}
     publication = analysis.read_checkpoint(analyze_job.PUBLICATION)

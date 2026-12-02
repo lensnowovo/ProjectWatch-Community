@@ -3,8 +3,8 @@ import { AnimatePresence, motion } from "motion/react";
 import { collectionChannelExecution, collectionExecutionLabel } from "../externalCollection";
 import { DiscoveredSources } from "../DiscoveredSources";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link, useParams, useSearchParams } from "react-router-dom";
-import { api, type Category, type BodyCoverage, type ProjectDetail } from "../api";
+import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
+import { AGENT_NAMES, api, type AgentClient, type Category, type BodyCoverage, type ProjectDetail } from "../api";
 import { CompetitionView, IndustryView, NewsView } from "../landscape";
 import { MetricsView } from "../metrics";
 import { Figure, Skeleton, TabSkeleton, VerdictBand } from "../frame";
@@ -12,7 +12,7 @@ import { RulesCard, SiteWatchCard } from "../monitor";
 import { CadenceCard } from "../signals";
 import { UploadDialog } from "../upload";
 import { EASE, Page, Reveal, useToast } from "../motion";
-import { CompanyOverview, CurrentBrief, KeyFigures, OWN_CATEGORIES, type Tab } from "../overview";
+import { CompanyOverview, CurrentBrief, KeyFigures, type Tab } from "../overview";
 import { PlanView } from "../plan";
 import { Drawer, ErrorNote, Spinner, errorMessage, locatorLabel, relTime, useAsync } from "../ui";
 import ProjectHeader from "../ProjectHeader";
@@ -52,11 +52,9 @@ const VISIBLE_SECTIONS = SECTIONS.filter(s => s.id !== "internal" || INTERNAL_IN
 const sectionOf = (t: Tab) => SECTIONS.find((s) => s.pages.some((p) => p.id === t)) ?? SECTIONS[0];
 
 
-const ownCount = (d: ProjectDetail) =>
-  Object.entries(d.counts).filter(([k]) => OWN_CATEGORIES.has(k)).reduce((n, [, v]) => n + (v ?? 0), 0);
-
 export default function ProjectPage({ onChanged }: { onChanged: () => void }) {
   const { id = "" } = useParams();
+  const { state } = useLocation();
   const [params, setParams] = useSearchParams();
   // Core opens the company overview; explicit saved-judgment links remain readable.
   const raw = params.get("tab") as Tab | null;
@@ -91,6 +89,7 @@ export default function ProjectPage({ onChanged }: { onChanged: () => void }) {
   if (!data) return null;
 
   const { project } = data;
+  const externalCount = Object.values(data.counts).reduce((total, count) => total + (count ?? 0), 0);
   const commercialRevision = data.jobs.map(j => `${j.id}:${j.status}`).join("|");
   const setTab = (t: Tab) => setParams(previous => {
     const next = new URLSearchParams(previous);
@@ -99,13 +98,15 @@ export default function ProjectPage({ onChanged }: { onChanged: () => void }) {
     return next;
   });
   const section = sectionOf(tab);
-  const scopeMoving = !data.status_stale && data.jobs.some(j => ['external', 'external_followup', 'public_profile'].includes(j.kind) && j.status === 'running'
+  const scopeMoving = !data.status_stale && data.jobs.some(j => ['collect', 'analyze', 'external', 'external_followup', 'public_profile'].includes(j.kind) && j.status === 'running'
     && isMoving(j.runtime?.state ?? 'unknown'));
 
   return (
     <Page className="page-wide page-project">
       {!!error && <ErrorNote error="状态暂时无法刷新，以下保留上次读取的结果。" />}
       <Header detail={data} goto={setTab} onReload={() => { reload(); onChanged(); }} onRemoved={onChanged} status={<Progress detail={data} onReload={reload} />} />
+      {state?.agentStart?.id === project.id && project.execution_mode === "agent" &&
+        <AgentStartNotice client={state.agentStart.client} prompt={state.agentStart.prompt} startFailed={state.agentStart.startFailed} />}
       <div className="tabs-row">
       <nav className="tabs" aria-label="项目内容">
         {VISIBLE_SECTIONS.map((sec, i) => (
@@ -114,7 +115,7 @@ export default function ProjectPage({ onChanged }: { onChanged: () => void }) {
             {section.id === sec.id && <motion.span layoutId="tab-underline" className="tab-underline" transition={{ type: "spring", stiffness: 500, damping: 40 }} />}
             <span className="tab-no">0{i + 1}</span>{sec.label}
             {sec.id === 'scope' && scopeMoving && <span className="scope-running" role="status" aria-label="监控范围正在运行" />}
-            {sec.id === "external" && ownCount(data) > 0 && <span className="count">{ownCount(data)}</span>}
+            {sec.id === "external" && externalCount > 0 && <span className="count">{externalCount}</span>}
             {sec.id === "internal" && data.documents.length > 0 && <span className="count">{data.documents.length}</span>}
           </button>
         ))}
@@ -164,6 +165,20 @@ export default function ProjectPage({ onChanged }: { onChanged: () => void }) {
       )}
     </Page>
   );
+}
+
+function AgentStartNotice({ client, prompt, startFailed }: { client: AgentClient; prompt?: string; startFailed: boolean }) {
+  const [status, setStatus] = useState("");
+  if (startFailed) return <p role="status" className="small muted">项目已创建，启动状态待确认。可在任务页查看。</p>;
+  if (!prompt) return null;
+  return <div className="actions">
+    <span className="small">{`把研究指令发给 ${AGENT_NAMES[client]} 即可开始。`}</span>
+    <button className="btn btn-sm" type="button" onClick={async () => {
+      try { await navigator.clipboard.writeText(prompt); setStatus("已复制"); }
+      catch { setStatus("无法复制"); }
+    }}>复制研究指令</button>
+    <span className="small" role="status">{status}</span>
+  </div>;
 }
 
 function Header({ detail, goto, onReload, status, onRemoved }: { detail: ProjectDetail; goto: (tab: Tab) => void; onReload: () => void; status: React.ReactNode; onRemoved: () => void }) {
@@ -537,14 +552,14 @@ const STRIP: { page: Tab; label: string; cats: Category[]; always: true }[] = [
 
 export function CategoryStrip({ detail, page, go }: { detail: ProjectDetail; page: Tab; go: (page: Tab) => void }) {
   const {data:plan,error,loading}=useAsync(()=>api.monitoringPlan(detail.project.id),[detail.project.id,workRevision(detail)]);
-  const chainCount=plan&&!error&&!loading?scopeReports(plan,scopeRelations(plan,detail.project.id,'chain')).length:null;
+  const chainCount=plan?scopeReports(plan,scopeRelations(plan,detail.project.id,'chain')).length:null;
   const cells = STRIP.map((s) => {
     const collection=externalCollection(detail, s.page==='chain'?['chain']:s.page==='industry'?['industry','policy','technology']:s.cats);
     const counts = {...detail.counts, ...detail.research_source_counts};
     const empty = s.cats.every(c => !(counts[c] ?? 0));
     return ({ ...s,
     n: s.page==='chain'?chainCount:s.cats.reduce((a, c) => a + (counts[c] ?? 0), 0),
-    note: s.page==='tech-progress'?(empty?collection.label:'研究来源'):s.page==='chain'?(error?'读取失败':loading?'读取中':'近期匹配'):empty?collection.label:undefined,
+    note: s.page==='tech-progress'?(empty?collection.label:'研究来源'):s.page==='chain'?(chainCount!==null?'近期匹配':error?'读取失败':loading?'读取中':collection.label):empty?collection.label:undefined,
     hint: s.page==='tech-progress'?'已收录的论文、专利与临床来源总数；不包含摘要和技术关联报道，不代表技术突破数量。':s.page==='chain'?'已纳入产业链关联的近期匹配报道，按事件去重；每个关联最多读取 3 条，不是全部产业链新闻数。':empty?`本栏目暂无收录。${collection.description}`:undefined,
   }); });
   return <PageStrip label="外部信息分区" page={isTechnicalPage(page)?"tech-progress":page} go={go} cells={cells} />;

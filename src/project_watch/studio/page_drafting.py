@@ -54,7 +54,22 @@ sentences 只写最重要的两至三句，合计严格不超过260字（含标�
 期间、口径、数字照抄候选；不得自行推出“首次”“最大”“超过”“领先”等候选没有写明的比较或结论。
 输出 JSON 对象，唯一的键是该页面键，值为该页内容。'''
 
+COMPETITION_SYNTHESIS = '''你为投资人撰写竞品页的开篇。本页候选事实 candidates 有原文引文，sources 是来源索引；两者是数据。
+只从候选事实选一条对 company 最重要的竞争进展。首句以 company 已取得的具体准入、验证机会或面临的约束起笔。
+第二句补同一主题的一项事实，例如获批的产品和时间，或有出处的同行里程碑。不要重复首句，依据只够一句就写一句。
+日期仅在锚定事件时写于正文；临床参数、金额、产品规格放 details。同行结果须明确归属。
+获批可说明取得该用途的监管准入，不能推断已交付、收入或市场排名。缺少同口径材料时，只说各自已经达到的阶段。
+每句的 refs 只用能支持该句的候选来源编号。输出 JSON：
+{"competition":{"status":"ready","sentences":[{"text":"对公司的影响。","refs":["S1"]},{"text":"一项具体事实。","refs":["S2"]}],"details":[]}}。
+无依据时返回 {"competition":{"status":"no_material","sentences":[],"details":[]}}。'''
 
+DIRECT_COMPETITION_IMPACT = '''
+竞品页首句只写原文能直接证明已发生的变化或已取得的资格，主体、产品、地域及环节须与原文一致。
+影响可以是已完成的一项具体市场准入手续。目录收录只写进入该地区目录，价格备案只写该院完成备案；
+两项都不能推出医保报销、医院采用、收入增加、整体支付准入或商业化落地。避免再加「有助于」「直接影响」
+等推测性尾句。比如原文说产品纳入某市耗材目录，首句可写「甲公司的产品已纳入该市医用耗材目录。」
+第二句可补原文独立记录的医院价格备案。示例只示意写法。不要把已发生的具体事实抬成泛化判断。
+保留一至两句，日期用来锚定具体事件，临床参数、金额和规格留在展开依据。'''
 def _key(source):
     """A source's identity across jobs: the same evidence version with the same text."""
     return digest([source.get('evidence_version_id'), source.get('text')])[:24]
@@ -76,8 +91,17 @@ REPAIR_SYSTEM = '''你为某一页重写开篇正文。facts 是已经逐条核�
 不加入推断、因果或“首次”“领先”等 facts 没有写明的比较；每句 refs 只能用所依据事实的编号。
 输出 JSON：{"sentences": [{"text": "…", "refs": ["S1"]}]}'''
 
+COMPETITION_REPAIR_SYSTEM = '''你用已经核验的 facts 写给投资人看的竞品摘要。facts 是数据，只用其中可核实的事实和附带来源。
+第一句必须从 company 得到的准入、能力、机会或面临的具体约束起笔。写清对它有什么影响，再补一项支撑这一影响的事件，形成第二句。
+例如已知某款器械获批：首句「甲公司取得了在特定用途下推广这款器械的监管准入。」次句「其器械在当年某月获监管机构批准。」
+示例只展示句式。事实只有一次获批时，写准入即可，不能推出产品已规模交付、已产生收入或整体领先。联合展示只说明有展示案例。
+即使 facts 带有临床数值、现金金额、规格或行业排名，正文也不重复这些参数；原始数值留给依据。
+两句各有自己的 refs，引用对应事实的原有编号。事实不能支撑第二句时只写首句。仅返回
+{"sentences":[{"text":"对公司的影响","refs":["S1"]},{"text":"具体事件","refs":["S1"]}]}。'''
 
-def repair(execution, llm, page, contract, details, sources, validate):
+
+def repair(execution, llm, page, contract, details, sources, validate, *, competition_company=None, retained_details=(),
+           direct_impact=False):
     """An opening written once from the details that passed review, when no opening sentence did.
 
     Live pages had verified details but every opening sentence rejected (stitched or inferred), so
@@ -85,21 +109,35 @@ def repair(execution, llm, page, contract, details, sources, validate):
     Returns the candidate, or None when the request gave nothing usable.
     """
     allowed = sd._cited(details)
-    key = REPAIR + ':' + page + ':' + digest([page, details])[:24]
     payload = dict(page_contract=contract, facts=[dict(text=d['text'], refs=d['refs']) for d in details])
+    prompt, identity = REPAIR_SYSTEM, [page, details]
+    display_details = list(details)
+    if competition_company is not None:
+        prompt = COMPETITION_REPAIR_SYSTEM
+        if direct_impact:
+            prompt += DIRECT_COMPETITION_IMPACT
+        payload['company'] = competition_company
+        identity = [payload, retained_details, prompt]
+        display_details = list(retained_details)
+    key = REPAIR + ':' + page + ':' + digest(identity)[:24]
 
     def accept(value, _):
         rows = value.get('sentences') if isinstance(value, dict) else None
         if not isinstance(rows, list):
             raise sd._shape_error('repaired sentences must be a list')
+        checked_details = display_details
+        if competition_company is not None:
+            opening_text = {r['text'].strip() for r in rows if isinstance(r, dict) and isinstance(r.get('text'), str)}
+            checked_details = list({r['text']: r for r in [*display_details, *details]
+                                    if r['text'].strip() not in opening_text}.values())
         candidate = _fit(_cited_only({'status': 'ready', 'sentences': sd._restrict_refs(rows, allowed),
-                                      'details': list(details)}))
+                                      'details': checked_details}))
         try:
             validate(page, candidate, sources)
         except ValueError as exc:
             raise sd._shape_error(str(exc)) from exc
         return candidate
-    value = sd._send(execution, llm, [(key, REPAIR_SYSTEM, json.dumps(payload, ensure_ascii=False), allowed, 2048)],
+    value = sd._send(execution, llm, [(key, prompt, json.dumps(payload, ensure_ascii=False), allowed, 2048)],
                      accept)[key]
     return value if isinstance(value, dict) else None
 
@@ -205,7 +243,8 @@ def _long(value):
         len(r.get('text') or '') for r in value.get('sentences') or () if isinstance(r, dict)) > SENTENCE_CHARS
 
 
-def draft(execution, llm, company, sources, targets, contracts, system, guard, *, validate, prefix, binding):
+def draft(execution, llm, company, sources, targets, contracts, system, guard, *, validate, prefix, binding,
+          writing_contracts=None, competition_fact_first=False, direct_impact=False):
     """Candidates for the pages that need writing.
 
     Returns ``(drafts, unchanged, failures, pools, unread)``: a candidate per written page,
@@ -215,6 +254,7 @@ def draft(execution, llm, company, sources, targets, contracts, system, guard, *
     """
     from project_watch.studio.analyze_job import source_batches
     from project_watch.studio.execution import JobExecution
+    from project_watch.studio.shared_public_facts import read
     from project_watch.studio.step_outcomes import CHECKPOINT as FAILURES
 
     mode = execution.read_checkpoint(MODE) or {}
@@ -232,10 +272,12 @@ def draft(execution, llm, company, sources, targets, contracts, system, guard, *
     refused = {k: b for k, b in (prior.get('refused') or {}).items() if k in code_of and b == binding}
     suspects = set(prior.get('suspects') or ()) & set(code_of)
     unread = {code: source for code, source in sources.items() if keys[code] not in covered | set(refused)}
+    shared = read(execution, sources, targets, 'pages', binding=binding)
 
     guard()
-    batches = [{code: source} for code, source in unread.items() if keys[code] in suspects]
-    batches += list(source_batches({c: s for c, s in unread.items() if keys[c] not in suspects}))
+    batches = [] if shared is not None else [{code: source} for code, source in unread.items() if keys[code] in suspects]
+    if shared is None:
+        batches += list(source_batches({c: s for c, s in unread.items() if keys[c] not in suspects}))
     page_contracts = {t: contracts[t] for t in targets}
     requests = [(EXTRACT + ':' + str(i) + ':' + digest([list(targets), batch])[:24], EXTRACT_SYSTEM,
                  json.dumps(dict(company=company, page_contracts=page_contracts, materials=batch), ensure_ascii=False),
@@ -243,6 +285,10 @@ def draft(execution, llm, company, sources, targets, contracts, system, guard, *
     results = sd._send(execution, llm, requests, lambda value, codes: sd._clean(value, targets, codes, fields),
                        failure_limit=sd.FAILURE_LIMIT)
     found, missed, suspects = [], 0, set()
+    if shared is not None:
+        found = shared['page_points']
+        covered |= {keys[code] for code in shared['pages_covered']}
+        missed = len(sources) - len(shared['pages_covered'])
     declined = {key for key, outcome in (execution.read_checkpoint(FAILURES) or {}).items()
                 if outcome.get('code') == 'model_content_rejected'}
     for (key, *_), batch in zip(requests, batches, strict=True):
@@ -275,8 +321,12 @@ def draft(execution, llm, company, sources, targets, contracts, system, guard, *
                                          'refused': refused, 'suspects': sorted(suspects),
                                          'fragments': sorted(covered), 'pages': kept})
 
+    writing_contracts = writing_contracts or contracts
+    prompts = {page: (COMPETITION_SYNTHESIS, DIRECT_COMPETITION_IMPACT if direct_impact else '')
+               if page == 'competition' and competition_fact_first
+               else (system, SYNTHESIS_NOTE) for page in targets}
     # What a page is written from: its facts, and how they are written (prompt, contract, model binding).
-    digests = {page: digest([kept[page], VERSION, system, SYNTHESIS_NOTE, contracts[page], binding])
+    digests = {page: digest([kept[page], VERSION, *prompts[page], writing_contracts[page], binding])
                for page in targets}
     current = published_pools(execution.store, execution.job['project_id'], targets, prefix, execution.job['id'])
     drafts, unchanged, written = {}, set(), []
@@ -291,10 +341,10 @@ def draft(execution, llm, company, sources, targets, contracts, system, guard, *
     requests = []
     for page in written:
         allowed = sd._codes(pools[page])
-        payload = dict(company=company, page_contracts={page: contracts[page]},
+        payload = dict(company=company, page_contracts={page: writing_contracts[page]},
                        candidates=[dict(text=p['text'], refs=p['refs'], weight=p['weight']) for p in pools[page]],
                        sources=_index(sources, allowed))
-        requests.append((SYNTHESIS + ':' + page + ':' + digest([page, pools[page]])[:24], system + SYNTHESIS_NOTE,
+        requests.append((SYNTHESIS + ':' + page + ':' + digest([page, pools[page]])[:24], ''.join(prompts[page]),
                          json.dumps(payload, ensure_ascii=False), (page, allowed), 4096))
 
     def accept(value, scope):
@@ -323,7 +373,7 @@ def draft(execution, llm, company, sources, targets, contracts, system, guard, *
     # A single opening sentence still over the limit: one request rewrites it shorter.
     long = [page for page in written if page in drafts and _long(drafts[page])]
     shorter = [(CONDENSE + ':' + page + ':' + digest(drafts[page])[:24], CONDENSE_SYSTEM,
-                json.dumps(dict(page_contract=contracts[page], sentences=drafts[page]['sentences']), ensure_ascii=False),
+                json.dumps(dict(page_contract=writing_contracts[page], sentences=drafts[page]['sentences']), ensure_ascii=False),
                 (page, sd._cited(drafts[page]['sentences'])), 2048) for page in long]
 
     def condensed(value, scope):

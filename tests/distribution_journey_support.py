@@ -156,13 +156,16 @@ def configure(client):
     return saved
 
 
-def run_name_journey(client, app):
+def create_named_project(client):
     resolved = client.post('/api/studio/resolve', json={'name': COMPANY})
     assert resolved.status_code == 200, resolved.text
     entity = resolved.json()['candidates'][0]
     response = client.post('/api/studio/projects', json={'entity': entity, 'consent': True})
     assert response.status_code == 201, response.text
-    pid = response.json()['id']
+    return response.json()['id']
+
+
+def run_initial_round(client, app, pid):
     worker = app.state.studio_worker
     # Keep the real scheduler/worker. Avoid the periodic five-second window
     # reopening a new round while draining this single initial queue.
@@ -175,4 +178,9 @@ def run_name_journey(client, app):
         raise AssertionError('Synthetic first queue did not become idle in 30 steps')
     detail = client.get(f'/api/studio/projects/{pid}')
     assert detail.status_code == 200, detail.text
-    return pid, detail.json()
+    return detail.json()
+
+
+def run_name_journey(client, app):
+    pid = create_named_project(client)
+    return pid, run_initial_round(client, app, pid)

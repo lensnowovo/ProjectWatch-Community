@@ -1,13 +1,14 @@
 """Company identity resolution: name and/or BP -> candidate legal entities.
 
-Default path: public search snippets + model reasoning (free, may be imprecise).
+Default path: public search snippets + model reasoning.
 Optional path: a business-registry API (Tianyancha) when the user adds a key.
-The investor always picks the final entity; nothing is auto-confirmed.
+Only a candidate corroborated by a retrieved source is eligible for using an exact input name directly.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from urllib.parse import urlencode
 
 from project_watch.studio.http import Http, HttpError
@@ -126,6 +127,11 @@ def resolve_company(name: str, *, bp_text: str = "", llm: LLM, collectors: Colle
     if not isinstance(data, dict) or not isinstance(data.get("candidates", []), list):
         raise ValueError("主体识别模型返回的结构不正确，应包含 candidates 数组")
     candidates = []
+    def name_key(value):
+        return " ".join(value.split()).casefold()
+
+    registry_by_name = {name_key(row["legal_name"]): row for row in registry_hits}
+    sources_by_url = {row["url"]: name_key(f"{row['title']} {row['snippet']}") for row in evidence if row.get("url")}
     for c in (data.get("candidates") or [])[:4]:
         if not isinstance(c, dict) or not c.get("legal_name"):
             continue
@@ -134,8 +140,18 @@ def resolve_company(name: str, *, bp_text: str = "", llm: LLM, collectors: Colle
         cleaned["confidence"] = max(0, min(100, int(c.get("confidence") or 0)))
         cleaned["reason"] = str(c.get("reason") or "")[:500]
         cleaned["evidence"] = [str(u)[:500] for u in (c.get("evidence") or [])][:5]
+        legal_key = name_key(cleaned["legal_name"])
+        registry_hit = registry_by_name.get(legal_key)
+        if registry_hit:
+            cleaned["registry"] = True
+            cleaned["credit_code"] = registry_hit["credit_code"]
+        occurrence = re.compile(rf"(?<!\w){re.escape(legal_key)}(?!\w)") if legal_key else None
+        cleaned["corroborated"] = bool(occurrence and any(
+            occurrence.search(sources_by_url.get(url, "")) for url in cleaned["evidence"]
+        ))
         candidates.append(cleaned)
-    if data.get("notes"):
-        notes.append(str(data["notes"])[:500])
+    identity_notes = str(data.get("notes") or "")[:500]
+    if identity_notes:
+        notes.append(identity_notes)
     return {"query": name, "method": "registry" if registry_hits else "ai_search",
-            "candidates": candidates, "notes": "；".join(notes)}
+            "candidates": candidates, "notes": "；".join(notes), "identity_notes": identity_notes}

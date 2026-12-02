@@ -61,7 +61,7 @@ _SOURCE_BINARY_ASSETS = {
     **{'frontend/src/fonts/' + name: (digest, 'frontend/src/fonts/' + license_file, license_digest)
        for name, (digest, license_file, license_digest) in _FONT_SOURCE_ASSETS.items()},
     **{'src/project_watch/web/assets/' + name: (value[0], 'src/' + _STUDIO_LICENSE_ASSET,
-        'be56197285bf633e2cc783412fb4da2a58381610651aac90649bbaadd905e7b6')
+        'fbb1cb198ad448bc1c15678ac3cb76cc63d1f616a35288b4b40cdfb82d7777fe')
        for name, value in _FONT_SOURCE_ASSETS.items()},
     **{'src/' + name: (digest, 'LICENSE', '4e88c4b08046adf99563039cc2546ff0c1ed20f0ad046643ff4d0f27aa3ae65a')
        for name, digest in _BRAND_ASSETS.items()},

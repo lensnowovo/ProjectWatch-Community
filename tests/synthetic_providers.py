@@ -91,6 +91,20 @@ def model_answer(system, user, state):
                                 {'id': ids[1], 'status': 'weakened', 'signals': [{'item': 'not-given', 'why': '编造'}]}],
                 'unforeseen': [{'text': '出现新技术路线', 'items': [items[0]]}, {'text': '无依据', 'items': []}],
                 'explore': [{'query': 'Synthetic Rival 新靶点', 'reason': '新竞品'}]}
+    if 'judgments 与 pages' in system or 'quotes 的键就是' in system:
+        state['extractions'] = state.get('extractions', 0) + 1
+        state['shared_extractions'] = state.get('shared_extractions', 0) + 1
+        if state.get('fail_draft'):
+            state['fail_draft'] -= 1
+            return 500
+        payload = json.loads(user)
+        first, source = next(iter(payload['materials'].items()))
+        quote = source['text'][:40]
+        proof = {'quotes': {first: quote}} if 'quotes 的键就是' in system else {
+            'refs': [first], 'proof': [dict(ref=first, quote=quote)]}
+        return {'judgments': [dict(section=name, field=fields[0], text='合成材料记录了研发进展。',
+                                   weight='high', **proof)
+                              for name, fields in payload['fields'].items()], 'pages': []}
     if '开篇摘要准备素材' in system:  # page summary extraction: nothing summary-worthy in synthetic material
         state['page_extractions'] = state.get('page_extractions', 0) + 1
         return {'points': []}

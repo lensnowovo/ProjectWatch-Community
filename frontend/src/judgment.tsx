@@ -27,12 +27,22 @@ const SCALE_NOTES: Record<ScaleKey, string> = {
   maturity: "从趋于落后到前沿探索；越靠右不代表商业化越成熟。", consensus: "从少数派路线到行业共识。",
 };
 
-/** Upper half of a scale reads as favourable, the bottom step as adverse. */
+const VERDICT_TONES: Partial<Record<ScaleKey, Readonly<Record<string, "up" | "down">>>> = {
+  operations: { improving: "up", pressured: "down" },
+  position: { leading: "up", ahead: "up", behind: "down", lagging: "down" },
+  chain: { favorable: "up", pressured: "down" },
+  industry: { expanding: "up", growing: "up", cooling: "down" },
+  maturity: { frontier: "up", advanced: "up", dated: "down" },
+};
+
+/** Color represents the direction of a conclusion, independent of scale order. */
 export function verdictTone(scale: ScaleKey, verdict?: string): "up" | "down" | "" {
-  const steps = SCALES[scale] as readonly string[];
-  const at = verdict ? steps.indexOf(verdict) : -1;
-  if (at < 0) return "";
-  return at > (steps.length - 1) / 2 ? "up" : at === 0 || (steps.length === 5 && at === 1) ? "down" : "";
+  const tones = VERDICT_TONES[scale];
+  return verdict && tones && Object.prototype.hasOwnProperty.call(tones, verdict) ? tones[verdict] : "";
+}
+
+export function scopedPeerLabel(reasons?: string[], comparisonCount = 0): string | undefined {
+  return reasons?.includes("peer_evidence_scope") ? (comparisonCount ? "分项对照" : "阶段进展") : undefined;
 }
 
 const CONFIDENCE_LABEL: Record<Confidence, string> = { high: "把握高", medium: "把握中", low: "把握低" };
@@ -133,34 +143,35 @@ function ChangeIf({ items }: { items: string[] }) {
 }
 
 /** Shared body: scale on top, for/against side by side, then what would change it. */
-export function JudgmentBody({ scale, verdict, labels, summary, pro, con, proTitle = "支持这个判断", conTitle = "相反的依据", changeIf = [], state, reasons, annotations, children, compact = false }: {
+export function JudgmentBody({ scale, verdict, labels, summary, pro, con, proTitle = "支持这个判断", conTitle = "相反的依据", changeIf = [], state, reasons, annotations, children, compact = false, scopeLabel, summaryRefs }: {
   scale: ScaleKey; verdict: string; labels: Record<string, string>; summary?: string;
   pro: InsightPoint[]; con: InsightPoint[]; proTitle?: string; conTitle?: string; changeIf?: string[];
   state?: string; reasons?: string[]; annotations?: { span: string; code: string; original?: string }[];
-  children?: ReactNode; compact?: boolean;
+  children?: ReactNode; compact?: boolean; scopeLabel?: string; summaryRefs?: InsightRef[];
 }) {
   const status = <StatusLine state={state} reasons={reasons} />;
   return <div className={`jd-body${compact ? ' jd-body-compact' : ''}`}>
     <div className={`jd-overview${summary || children || state ? ' jd-overview-split' : ''}`}>
-    <Scale scale={scale} value={verdict} labels={labels} state={state} />
+    {scopeLabel ? <strong className="qa-verdict">{scopeLabel}</strong> : <Scale scale={scale} value={verdict} labels={labels} state={state} />}
     {(summary || children || state) && <div className="jd-reading">
     {summary && <AnnotatedSummary text={summary} notes={annotations} />}
+    {summaryRefs?.length ? <Refs refs={summaryRefs} /> : null}
     {status}
     {children}
     </div>}
     </div>
-    <JudgmentEvidence compact={compact}>
+    <JudgmentEvidence compact={compact} label={scopeLabel ? "展开依据" : undefined}>
     <div className="jd-cols">
-      <Points title={proTitle} points={pro} tone="plus" empty="没有带出处的依据。" />
-      <Points title={conTitle} points={con} tone="minus" empty="没有带出处的相反依据。" />
+      <Points title={proTitle} points={pro} tone={scopeLabel ? undefined : "plus"} empty={scopeLabel ? "" : "没有带出处的依据。"} />
+      <Points title={conTitle} points={con} tone={scopeLabel ? undefined : "minus"} empty={scopeLabel ? "" : "没有带出处的相反依据。"} />
     </div>
     <ChangeIf items={changeIf} />
     </JudgmentEvidence>
   </div>;
 }
 
-function JudgmentEvidence({compact,children}:{compact:boolean;children:ReactNode}) {
-  return compact ? <details className="chart-evidence"><summary>判断依据、反向信号与风险</summary>{children}</details> : <>{children}</>;
+function JudgmentEvidence({compact,children,label="判断依据、反向信号与风险"}:{compact:boolean;children:ReactNode;label?:string}) {
+  return compact ? <details className="chart-evidence"><summary>{label}</summary>{children}</details> : <>{children}</>;
 }
 
 function Provenance({ view }: { view: InsightView }) {
@@ -196,10 +207,12 @@ export function CompetitionReading({ position }: { position: InsightAnalysis["po
 export function PositionJudgment({ view, compact = false }: { view: InsightView | null; compact?: boolean }) {
   const p = view?.record?.analysis.position;
   if (!view?.record || !p) return null;
+  const scopeLabel = scopedPeerLabel(p.reason_codes, p.against?.length);
   return <Block card className="jd-card" title="竞争位置判断" note={<Provenance view={view} />} action={<Confidence value={p.confidence} />}>
     <JudgmentBody compact={compact} scale="position" verdict={p.verdict} labels={view.labels.position} summary={p.summary} pro={p.for} con={p.against} changeIf={p.change_if}
-      state={p.state} reasons={p.reason_codes} annotations={p.annotations}>
-      <CompetitionReading position={p} />
+      state={p.state} reasons={p.reason_codes} annotations={p.annotations} scopeLabel={scopeLabel} summaryRefs={p.summary_refs}
+      proTitle={scopeLabel ? "已证实的进展" : undefined} conTitle={scopeLabel ? "同口径对照" : undefined}>
+      {!scopeLabel && <CompetitionReading position={p} />}
       {p.peers.length > 0 && <p className="jd-peers"><span>对比对象</span>{p.peers.map((n) => <b key={n}>{n}</b>)}</p>}
     </JudgmentBody>
   </Block>;

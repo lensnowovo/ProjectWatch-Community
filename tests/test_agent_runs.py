@@ -1,9 +1,11 @@
 """ProjectWatch starts the local Codex for an authorized Agent project, on demand and on schedule."""
 import json
+import os
 import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -146,6 +148,36 @@ def test_codex_status_reports_availability_and_login(tmp_path, codex, monkeypatc
     assert status['available'] and status['logged_in'] and status['version'] == 'codex-cli 0.0.0-test'
     monkeypatch.setenv('FAKE_CODEX_LOGGED_IN', '0')
     assert not web.get('/api/studio/agent/codex?refresh=true').json()['logged_in']
+
+
+@pytest.mark.parametrize('bad_launcher', ['unlaunchable', 'unrelated'])
+def test_windows_codex_discovers_user_npm_install_when_desktop_path_is_stale(tmp_path, monkeypatch, bad_launcher):
+    stale = tmp_path / 'desktop path'
+    stale.mkdir()
+    broken = stale / 'codex.exe'
+    broken.touch()
+    user = tmp_path / 'user npm'
+    native = user / 'node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/target/bin/codex.exe'
+    native.parent.mkdir(parents=True)
+    native.touch()
+    user_paths = os.pathsep.join((f'"{user}"', str(user), 'relative-path'))
+    monkeypatch.setattr(agent_runs, '_codex_commands',
+                        lambda: agent_runs._windows_codex_commands((str(stale), user_paths)))
+    calls = []
+
+    def probe(command, _timeout):
+        calls.append(command)
+        if command[0] == str(broken):
+            if bad_launcher == 'unlaunchable':
+                raise PermissionError('stale Windows launcher')
+            return SimpleNamespace(returncode=0, stdout=b'other program 1.0\n')
+        return SimpleNamespace(returncode=0, stdout=b'codex-cli 0.0.0-test\n')
+
+    monkeypatch.setattr(agent_runs, '_quiet_run', probe)
+    monkeypatch.setattr(agent_runs, '_STATUS_CACHE', {})
+    assert list(agent_runs._codex_commands()) == [[str(broken)], [str(native)]]
+    assert agent_runs.codex_status() == {'available': True, 'logged_in': True, 'version': 'codex-cli 0.0.0-test'}
+    assert calls == [[str(broken), '--version'], [str(native), '--version'], [str(native), 'login', 'status']]
 
 
 def test_codex_gets_no_local_tools_and_no_projectwatch_environment(tmp_path, codex, monkeypatch):
