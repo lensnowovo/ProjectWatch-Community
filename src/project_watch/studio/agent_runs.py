@@ -15,6 +15,7 @@ import time
 import uuid
 from collections import Counter
 from contextlib import closing, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -23,6 +24,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from project_watch.studio import agent_foundation
 from project_watch.studio.settings import SettingsUnavailable
 from project_watch.studio.store import now
 
@@ -183,7 +185,7 @@ def bridge_command():
     return str(executable), ['-I', '-B', '-m', 'project_watch.studio.agent_bridge']
 
 
-def auto_prompt(project_id, project_name, server_name, *, collect_only=False):
+def auto_prompt(project_id, project_name, server_name, *, collect_only=False, foundation=False):
     analysis = ('4. 写回新闻与来源；留给已授权的模型生成摘要和分项判断。每条重要动态至少附一条已实际阅读的公开原文、'
                 '逐字摘录、URL、发布日期和真实 read_scope。text 只写摘录，不能写你自己的总结。'
                 '搜索摘要标为 summary，只能搜索到摘要就不要标成正文。保留事件日期与报道日期的区别。'
@@ -219,6 +221,7 @@ def auto_prompt(project_id, project_name, server_name, *, collect_only=False):
             '对手且能说清如何影响本公司），notable 给值得知道的进展，routine 给例行信息。'
             '来源附 URL、日期及实际 read_scope，区分事实和判断。保留人的笔记，不将商业数据冒充公开来源。\n'
             + analysis +
+            (agent_foundation.instructions(agent_foundation.DIRECTIONS, collect_only=collect_only) + '\n' if foundation else '') +
             '5. 根据本轮发现，仅在需要时用 update_monitoring_scope 增减关注点，写明 queries、reason、exit_rule；'
             '退出条件满足可标 retired。范围保存不代表已执行搜索。\n'
             '6. 保存成功以工具回执 saved=true 为准，直接用回执的 version 和 scope_version 继续。'
@@ -254,7 +257,9 @@ def _finished_trace(path, stamp):
                 event = json.loads(line)
                 item = event.get('item') or {}
                 if event.get('type') == 'turn.completed':
-                    cached = (event.get('usage') or {}).get('cached_input_tokens')
+                    tokens = (event.get('usage') or {}).get('cached_input_tokens')
+                    if tokens is not None:
+                        cached = (cached or 0) + tokens
                 if event.get('type') != 'item.completed':
                     continue
                 if item.get('type') == 'web_search':
@@ -267,6 +272,16 @@ def _finished_trace(path, stamp):
                         counts['rejected_writes'] += 1
     return receipts, {'web_searches': counts['web_searches'], 'rejected_writes': counts['rejected_writes'],
                       'cached_input_tokens': cached}
+
+
+@dataclass
+class CollectionPass:
+    status: str
+    code: int | None
+    error: str
+    summary: str
+    usage: dict
+    receipts: list
 
 
 class Child:
@@ -347,6 +362,10 @@ class AgentRunner:
                     result = JobExecution(self.store, {'id': job['id']}).read_checkpoint(RESULT, db=db) or {}
                     row['analysis'] = {'status': job['status'], 'outcome': result.get('status'),
                                        'pages': result.get('pages', []), 'judgments': result.get('published', [])}
+                foundation = db.execute('SELECT value FROM studio_state WHERE key=?',
+                                        (agent_foundation.RUN + row['id'],)).fetchone()
+                if foundation:
+                    row['foundation'] = json.loads(foundation[0])
         from project_watch.studio.agent_results import round_delivery
 
         for row in rows:
@@ -478,11 +497,16 @@ class AgentRunner:
             # Results written before the stop stay; the outcome of the rest is unknown.
             self._interrupt(run_id, '已停止；停止前可能已写回部分结果')
 
-    def _finish(self, run_id, status, *, review_binding='', receipts=(), **fields):
+    def _finish(self, run_id, status, *, review_binding='', receipts=(), foundation=None, **fields):
         columns = ['status=?', 'finished_at=?'] + [f'{k}=?' for k in fields]
         with self._lock, closing(self.store._connect()) as db, db:
             changed = db.execute(f"UPDATE studio_agent_runs SET {','.join(columns)} WHERE id=? AND status='running'",
                                  (status, now(), *fields.values(), run_id)).rowcount
+            if changed and foundation is not None:
+                project_id = db.execute('SELECT project_id FROM studio_agent_runs WHERE id=?', (run_id,)).fetchone()[0]
+                db.executemany('INSERT INTO studio_state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                               [(key, json.dumps(foundation)) for key in
+                                (agent_foundation.RUN + run_id, agent_foundation.PROJECT + project_id)])
             if changed and status == 'done' and review_binding and run_id not in self._stopping and not self._closing.is_set():
                 from project_watch.studio.agent_analysis import schedule
 
@@ -559,7 +583,8 @@ class AgentRunner:
         run_id, project_id = run['id'], run['project_id']
         from project_watch.studio.agent_analysis import approved_binding
 
-        binding = self.settings(project_id)['analysis_binding']
+        settings = self.settings(project_id)
+        binding = settings['analysis_binding']
         if binding and (not self.settings_store or binding != approved_binding(self.settings_store.load().model)):
             return self._finish(run_id, 'failed', error='分析模型已变更，请重新授权')
         located = locate_codex()
@@ -584,29 +609,120 @@ class AgentRunner:
         name = 'projectwatch_' + run['connection_id'][:12]
         python, args = bridge_command()
         prefix = f'mcp_servers.{name}'
+        foundation = self._needs_foundation(run)
         argv = [*command, 'exec', '--ignore-user-config', '--skip-git-repo-check', '--sandbox', 'read-only',
-                '--ephemeral', '--json', '--color', 'never', '-C', str(work), '-o', str(folder / 'last.txt'),
+                '--ephemeral', '--json', '--color', 'never', '-C', str(work),
                 *[arg for tool in LOCAL_TOOLS for arg in ('--disable', tool)],
                 '-c', 'web_search="live"',
                 '-c', f'{prefix}.command={json.dumps(python)}',
                 '-c', f'{prefix}.args={json.dumps(args)}',
                 '-c', f'{prefix}.env={{PROJECT_WATCH_AGENT_CONFIG={json.dumps(str(path.resolve()))}}}',
                 # Only this server's tools, which the project grant already limits, run without a prompt.
-                '-c', f'{prefix}.default_tools_approval_mode="approve"',
-                auto_prompt(project_id, project['name'], name, collect_only=bool(binding))]
+                '-c', f'{prefix}.default_tools_approval_mode="approve"']
+        deadline = time.monotonic() + TIMEOUT_SECONDS
+        initial = self._collect(run_id, argv, folder, deadline,
+                                auto_prompt(project_id, project['name'], name, collect_only=bool(binding),
+                                            foundation=foundation))
+        passes = [initial]
+        coverage = None
+        result = initial
+        if foundation:
+            initial = self._confirm_writes(run, initial)
+            passes[0] = result = initial
+        if foundation and initial.code == 0 and initial.status in ('done', 'failed'):
+            # A completed turn that saved nothing can still fill its gaps in the focused pass.
+            missing = agent_foundation.remaining(self.store, run, initial.receipts)
+            coverage = {'remaining': missing, 'supplement': 'not_needed'}
+            if missing:
+                coverage['supplement'] = 'skipped'
+                try:
+                    current = self.settings(project_id)
+                    eligible = (settings == current and self.service.project(project_id)['status'] != 'removed'
+                                and (not binding or approved_binding(self.settings_store.load().model) == binding))
+                    if eligible:
+                        path, config = self.connection(run['connection_id'])
+                        self._grant(run, path, config, renew=False)
+                except (HTTPException, RuntimeError, SettingsUnavailable):
+                    eligible = False
+                if eligible and run_id not in self._stopping and not self._closing.is_set() and time.monotonic() < deadline:
+                    self.store.set_state(agent_foundation.RUN + run_id,
+                                         json.dumps({'remaining': missing, 'supplement': 'running'}))
+                    extra = self._collect(run_id, argv, folder, deadline,
+                                          agent_foundation.followup(project_id, project['name'], missing, collect_only=bool(binding)),
+                                          supplement_settings=settings)
+                    extra = self._confirm_writes(run, extra)
+                    if extra.status not in ('skipped', 'cancelled'):
+                        passes.append(extra)
+                    coverage = {'remaining': agent_foundation.remaining(self.store, run, initial.receipts + extra.receipts),
+                                'supplement': extra.status}
+                    if extra.error:
+                        coverage['error'] = extra.error
+                    if extra.status == 'unknown' or (initial.status == 'failed' and extra.status == 'done'):
+                        result = extra
+        receipts = [receipt for part in passes for receipt in part.receipts]
+        totals = {}
+        for key in ('input_tokens', 'output_tokens'):
+            tokens = [part.usage.get(key) for part in passes]
+            totals[key] = sum(tokens) if all(isinstance(n, int) for n in tokens) else None
+        summary = '\n'.join(part.summary for part in passes if part.summary)[:4000]
+        self._finish(run_id, result.status, exit_code=result.code, summary=summary, error=result.error,
+                     review_binding=binding, receipts=receipts, foundation=coverage, **totals)
+
+    def _confirm_writes(self, run, result):
+        from project_watch.studio.agent_results import confirmed_result_batch
+
+        with closing(self.store._connect()) as db:
+            started_at = db.execute('SELECT started_at FROM studio_agent_runs WHERE id=?', (run['id'],)).fetchone()[0]
+            if any(not confirmed_result_batch(db, run['project_id'], receipt, started_at) for receipt in result.receipts):
+                result.status, result.error = 'unknown', '写回回执无法与本轮项目记录对应'
+        return result
+
+    def _needs_foundation(self, run):
+        project_id = run['project_id']
+        if self.store.get_state(agent_foundation.PROJECT + project_id):
+            return False
+        if run['trigger'] != 'schedule':
+            return True
+        # A project can elect to wait for its first scheduled update.
+        with closing(self.store._connect()) as db:
+            return not db.execute("SELECT 1 FROM studio_agent_runs WHERE project_id=? AND status='done' AND id<>?",
+                                  (project_id, run['id'])).fetchone()
+
+    def _supplement_settings_match(self, run_id, settings):
+        from project_watch.studio.agent_analysis import approved_binding
+
+        with closing(self.store._connect()) as db:
+            pid = db.execute('SELECT project_id FROM studio_agent_runs WHERE id=?', (run_id,)).fetchone()[0]
+        try:
+            return (self.settings(pid) == settings and self.service.project(pid)['status'] != 'removed'
+                    and (not settings['analysis_binding'] or approved_binding(self.settings_store.load().model)
+                         == settings['analysis_binding']))
+        except (HTTPException, SettingsUnavailable):
+            return False
+
+    def _collect(self, run_id, argv, folder, deadline, prompt, *, supplement_settings=None):
+        supplement = supplement_settings is not None
+        output = folder / ('supplement.txt' if supplement else 'last.txt')
+        trace_path = folder / 'events.jsonl'
         status, code, error = 'unknown', None, ''
-        with open(folder / 'events.jsonl', 'wb') as log:
-            try:
-                child = Child(argv, _child_env(command), log)
-            except OSError as exc:
-                return self._finish(run_id, 'failed', error=f'Codex 无法启动：{exc}'[:300])
+        with trace_path.open('ab' if supplement else 'wb') as log:
+            offset = log.tell()
+            if offset:
+                log.write(b'\n')
+                log.flush()
             with self._lock:
+                if run_id in self._stopping or self._closing.is_set():
+                    return CollectionPass('cancelled', None, '已停止，Codex 未启动', '', {}, [])
+                if supplement and not self._supplement_settings_match(run_id, supplement_settings):
+                    return CollectionPass('skipped', None, '', '', {}, [])
+                try:
+                    child = Child([*argv, '-o', str(output), prompt], _child_env(argv), log)
+                except OSError as exc:
+                    return CollectionPass('failed', None, f'Codex 无法启动：{exc}'[:300], '',
+                                          {'input_tokens': 0, 'output_tokens': 0}, [])
                 self._child, self._current = child, run_id
-                stopped = run_id in self._stopping or self._closing.is_set()
             try:
-                if stopped:
-                    child.terminate()
-                code = child.wait(TIMEOUT_SECONDS)
+                code = child.wait(max(0, deadline - time.monotonic()))
                 status = 'done' if code == 0 else 'failed'
             except subprocess.TimeoutExpired:
                 child.terminate()
@@ -615,41 +731,47 @@ class AgentRunner:
                 with self._lock:
                     self._child = None
                 child.close()
-        summary, usage, lines, receipts, attempted = '', {}, [], [], 0
+        summary, usage, lines, receipts = '', {}, [], []
+        completed = False
+        pending = Counter()
         with suppress(OSError):
-            summary = (folder / 'last.txt').read_text(encoding='utf-8')[:4000].strip()
-        with suppress(OSError):
-            for line in (folder / 'events.jsonl').read_text(encoding='utf-8', errors='replace').splitlines():
+            summary = output.read_text(encoding='utf-8')[:4000].strip()
+        with trace_path.open('rb') as trace:
+            trace.seek(offset)
+            for line in trace.read().decode('utf-8', errors='replace').splitlines():
                 try:
                     event = json.loads(line)
                 except ValueError:
                     lines.append(line)
                     continue
                 item = event.get('item') or {}
-                if (event.get('type') == 'item.started' and item.get('type') == 'mcp_tool_call'
-                        and item.get('tool') in WRITE_TOOLS):
-                    attempted += 1
-                if (event.get('type') == 'item.completed' and item.get('type') == 'mcp_tool_call'
-                        and item.get('tool') in RESULT_TOOLS and item.get('status') == 'completed'
-                        and _tool_receipt(item).get('saved') is True):
-                    receipts.append(_tool_receipt(item))
+                if item.get('type') == 'mcp_tool_call' and item.get('tool') in WRITE_TOOLS:
+                    key = item.get('id') or item['tool']
+                    if event.get('type') == 'item.started':
+                        pending[key] += 1
+                    if event.get('type') == 'item.completed':
+                        receipt = _tool_receipt(item)
+                        if (item.get('status') == 'completed' and isinstance(receipt.get('saved'), bool)
+                                and receipt.get('status') != 'unknown' and receipt.get('operation_status') != 'unknown'):
+                            if pending[key]:
+                                pending[key] -= 1
+                            if receipt['saved'] and item['tool'] in RESULT_TOOLS:
+                                receipts.append(receipt)
                 if event.get('type') == 'turn.completed':
+                    completed = True
                     usage = event.get('usage') or {}
                 elif event.get('type') in ('error', 'turn.failed'):
                     lines.append(str(event.get('message') or event.get('error') or ''))
         reason = self._stopping.get(run_id) or ('ProjectWatch 退出时停止；可能已写回部分结果' if self._closing.is_set() else '')
         if reason and status != 'done':
             status, error = 'unknown', reason
+        if any(pending.values()):
+            status, error = 'unknown', error or '写回结果未确认，请查看项目记录'
         if status == 'done' and not receipts:
-            # Codex finished without a confirmed write: never report that as a completed round. A write that was
-            # sent but not confirmed may still have been saved, so its outcome is unknown rather than failed.
-            status, error = (('unknown', '写回结果未确认，请查看项目记录') if attempted
-                             else ('failed', 'Codex 结束了，但没有写回结果'))
+            status, error = ('failed' if completed else 'unknown'), 'Codex 结束了，但没有写回结果'
         if status == 'failed' and not error:
             error = (next((line for line in reversed(lines) if line.strip()), '') or f'Codex 退出码 {code}')[-300:]
-        self._finish(run_id, status, exit_code=code, summary=summary, error=error,
-                     review_binding=binding, receipts=receipts,
-                     input_tokens=usage.get('input_tokens'), output_tokens=usage.get('output_tokens'))
+        return CollectionPass(status, code, error, summary, usage, receipts)
 
     # ---- lifecycle --------------------------------------------------------------------
     def _interrupt(self, run_id, reason):

@@ -26,13 +26,16 @@ def codex(monkeypatch, tmp_path):
     return record
 
 
-def setup(tmp_path, *, authorize=True):
+def setup(tmp_path, *, authorize=True, with_foundation=False):
     home = tmp_path / 'home'
     app = create_studio_app(home, start_worker=False)
     web = TestClient(app, base_url='http://127.0.0.1:19431')
     connection = web.post('/api/studio/agent-connection', json={'client': 'codex'}).json()['connection_id']
     project = web.post('/api/studio/projects', json={'entity': {'legal_name': 'Synthetic Cells'}, 'consent': True,
                                                      'execution_mode': 'agent'}).json()['id']
+    if not with_foundation:
+        app.state.studio_store.set_state(agent_runs.agent_foundation.PROJECT + project,
+                                         json.dumps({'remaining': [], 'supplement': 'not_needed'}))
     if authorize:
         assert web.post(f'/api/studio/projects/{project}/agent-connection',
                         json={'client': 'codex', 'connection_id': connection}).status_code == 200

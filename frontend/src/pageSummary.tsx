@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, type InsightRef, type ProjectDetail } from './api';
+import { api, type InsightRef, type Job, type ProjectDetail } from './api';
 import { Refs } from './judgment';
 import { relTime } from './ui';
 import { jobWorkState } from './workState';
@@ -17,6 +17,11 @@ export function selectSummary(detail: ProjectDetail, subject: SummarySubject): S
   return generated?.text ? generated : null;
 }
 
+function summaryJob(job: Job, subject: SummarySubject, kind: string): boolean {
+  if (job.summary_pages) return subject in job.summary_pages;
+  return job.kind === kind && (!job.summary_subject || job.summary_subject===subject);
+}
+
 export function PageSummary({detail,subject,fallback}: {detail:ProjectDetail;subject:SummarySubject;fallback?:Summary}) {
   const [evidence,setEvidence]=useState(false);
   const project=detail.project.id;
@@ -26,8 +31,9 @@ export function PageSummary({detail,subject,fallback}: {detail:ProjectDetail;sub
   const [notice,setNotice]=useState('');
   const [requested,setRequested]=useState('');
   const kind:string=['ops','business','numbers','fin','risks'].includes(subject)?'internal_page_summary':'page_summary';
-  const busy=detail.jobs?.find(j=>j.kind===kind && (!j.summary_subject || j.summary_subject===subject) && (j.status==='queued'||j.status==='running'));
-  const last=detail.jobs?.find(j=>requested ? j.id===requested : j.kind===kind && (!j.summary_subject || j.summary_subject===subject));
+  const busy=detail.jobs?.find(j=>summaryJob(j,subject,kind) && (j.status==='queued'||j.status==='running')
+    && (!j.summary_pages || j.summary_pages[subject]==='pending'));
+  const last=detail.jobs?.find(j=>requested ? j.id===requested : summaryJob(j,subject,kind));
   useEffect(()=>{setNotice('');setRequested('');},[project,subject]);
   async function generate(){
     setSubmitting(true);setNotice('');
@@ -41,9 +47,13 @@ export function PageSummary({detail,subject,fallback}: {detail:ProjectDetail;sub
   // Shown text may be the caller's fallback (the current judgment's own summary): say so, rather
   // than "no new summary" under text that is plainly there.
   const usingFallback = !selectSummary(detail,subject) && !!fallback;
+  const outcome = last?.summary_pages?.[subject];
   const status = notice || (requested && !last && !busy ? '已提交生成请求。' :
-    last?.status==='failed' ? (usingFallback ? '页面摘要未完成，先显示当前判断的摘要；原因可在任务中查看。' : '本次摘要未完成，可在任务中查看原因。') :
-    last?.status==='done' && (!detail.page_summaries?.[subject] || (detail.page_summaries[subject].date < last.created_at))
+    summary && last && summary.date && summary.date < last.created_at &&
+      (outcome==='failed' || outcome==='unverified' || outcome==='incomplete' || (!outcome && last.status==='failed'))
+      ? '本次摘要未完成，显示已有内容。' :
+    summary && last?.status==='done' && (!outcome || outcome==='no_material')
+      && (!detail.page_summaries?.[subject] || (detail.page_summaries[subject].date < last.created_at))
       ? (usingFallback ? '本次材料未形成页面摘要，先显示当前判断的摘要。' : '本次材料未形成新的摘要。') : '');
   const refs=[...new Map((summary?.refs||[]).map(r=>[`${r.kind}:${r.source_id||r.url||r.code}`,r])).values()];
   return <section className="page-reading" aria-label={labels[subject]}>
@@ -72,13 +82,20 @@ function refDate(value: string): string {
 
 export function summaryStatus(detail: ProjectDetail, subject: SummarySubject): string {
   const internal = ['ops','business','numbers','fin','risks'].includes(subject);
-  const active = (kind:string) => detail.jobs?.some(j => j.kind === kind && (!j.summary_subject || j.summary_subject===subject) && ['running','waiting_response','queued'].includes(jobWorkState(detail,j)));
-  if (active(internal ? 'internal_page_summary' : 'page_summary')) return '正在整理各页摘要，完成后会自动显示。';
+  const active = (kind:string) => detail.jobs?.some(j => j.kind === kind && !j.summary_pages &&
+    (!j.summary_subject || j.summary_subject===subject) && ['running','waiting_response','queued'].includes(jobWorkState(detail,j)));
+  const kind = internal ? 'internal_page_summary' : 'page_summary';
+  const summaries = detail.jobs?.filter(j=>summaryJob(j,subject,kind)) ?? [];
+  if (summaries.some(j=>(!j.summary_pages || j.summary_pages[subject]==='pending') &&
+    ['running','waiting_response','queued'].includes(jobWorkState(detail,j)))) return '正在整理摘要，完成后会自动显示。';
+  const last = summaries[0];
+  const outcome = last?.summary_pages?.[subject];
+  if(outcome==='unverified') return '本轮暂无通过复核的摘要。';
+  if(outcome==='no_material') return '本轮暂无适合这页的可用材料。';
+  if(outcome==='incomplete') return '本轮材料整理未完成。';
+  if(outcome==='failed' || (!outcome && last?.status==='failed')) return '本轮摘要未完成，已有结果保留。';
   if (internal) return active('internal') ? '正在整理内部资料，摘要完成后会自动显示。' : '本页还没有可展示的摘要。';
   if (active('collect')) return '公开信息收集中，材料筛选后将自动整理摘要。';
   if (active('analyze') || active('report')) return '正在分析公开材料，各页摘要完成后会自动显示。';
-  const summaryKind:string='page_summary';
-  const last=detail.jobs?.find(j=>j.kind===summaryKind && (!j.summary_subject || j.summary_subject===subject));
-  if(last?.status==='failed') return '本轮摘要未完成，已有结果保留。';
   return '本页还没有可展示的摘要。';
 }

@@ -43,11 +43,12 @@ def _analysis_for(db, collect_id):
 def unit_yield(store, collect_id):
     """Per planned query: items it brought in this round, how many were screened, how many were relevant."""
     from project_watch.studio.collect_job import PATENTS
+    from project_watch.studio.collection_foundation import STAGE as FOUNDATION
     from project_watch.studio.collection_ledger import STAGE
     from project_watch.studio.execution import JobExecution
 
     execution = JobExecution(store, {'id': collect_id})
-    units = {u['id']: u for stage in (STAGE, PATENTS)  # the main plan and the patent document follow-up
+    units = {u['id']: u for stage in (STAGE, PATENTS, FOUNDATION)
              for u in ((execution.read_checkpoint(stage) or {}).get('plan') or {}).get('units') or []}
     counts = defaultdict(lambda: {'collected': 0, 'screened': 0, 'relevant': 0})
     with closing(store._connect()) as db:

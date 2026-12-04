@@ -112,6 +112,14 @@ class NewsResult(Record):
     refs: list[str] = Field(min_length=1, max_length=8)
 
 
+FoundationDirection = Literal['company', 'technology', 'competitor', 'chain', 'industry', 'policy']
+
+
+class BackgroundEvidence(Record):
+    direction: FoundationDirection
+    refs: list[str] = Field(min_length=1, max_length=8)
+
+
 class PositionResult(Record):
     verdict: Literal['leading', 'ahead', 'on_par', 'behind', 'lagging', 'unclear'] = 'unclear'
     confidence: Literal['high', 'medium', 'low'] = 'low'
@@ -188,13 +196,14 @@ class MonitoringResults(Record):
     deep: DeepResult | None = None
     pages: dict[PublicPage, PageResult] = Field(default_factory=dict)
     relations: list[ChainRelation] = Field(default_factory=list, max_length=40)
+    background: list[BackgroundEvidence] = Field(default_factory=list, max_length=40)
     research_notes: str = Field(default='', max_length=4000)
 
     @model_serializer(mode='wrap')
     def omit_empty_extensions(self, handler):
         payload = handler(self)
         # Existing API idempotency hashes must retain the exact legacy shape.
-        for key in ('pages', 'relations', 'research_notes'):
+        for key in ('pages', 'relations', 'background', 'research_notes'):
             if not payload.get(key):
                 payload.pop(key, None)
         return payload
@@ -219,7 +228,10 @@ class MonitoringResults(Record):
             raise ValueError('news can cite only public sources; internal analysis stays private')
         if (self.pages or self.relations) and ids != public:
             raise ValueError('use a separate public batch for page summaries and supply-chain relations')
-        if not (self.news or self.company or self.brief or self.deep or self.pages or self.relations):
+        excerpt_ids = {s.id for s in self.sources if s.kind == 'public' and s.read_scope != 'summary' and s.text.strip()}
+        if self.background and (ids != public or any(not set(row.refs) <= excerpt_ids for row in self.background)):
+            raise ValueError('background evidence requires readable public excerpts in a public batch')
+        if not (self.news or self.company or self.brief or self.deep or self.pages or self.relations or self.background):
             raise ValueError('a result bundle must include an output')
         if len(self.model_dump_json().encode()) > 512000:
             raise ValueError('result bundle exceeds 512 KiB')
@@ -304,6 +316,8 @@ def draft_submission(raw):
                 sources.append(source)
     allowed = {s.id for s in sources}
     public = {s.id for s in sources if s.kind == 'public'}
+    excerpts = {s.id for s in sources if s.id in public and s.read_scope != 'summary' and s.text.strip()}
+    background = unique(list_rows('background'), BackgroundEvidence, 'background', allowed=excerpts)
     news = unique(list_rows('news'), NewsResult, 'news', identity='key', allowed=public)
     relation_items = [(index, relation) for index, row in enumerate(list_rows('relations'))
                       if (relation := parse(ChainRelation, row, f'relations.{index}', public))]
@@ -347,11 +361,11 @@ def draft_submission(raw):
             pages[key] = page
     if 'pages' in raw and not isinstance(raw['pages'], dict):
         reject('pages', 'expected_object')
-    if not any((news, pages, relations, *(result.get(k) for k in ('company', 'brief', 'deep')))):
+    if not any((news, pages, relations, background, *(result.get(k) for k in ('company', 'brief', 'deep')))):
         return None, rejected or [{'field': 'results', 'code': 'no_valid_output'}], []
-    result.update(news=news, pages=pages, relations=relations, sources=sources)
+    result.update(news=news, pages=pages, relations=relations, background=background, sources=sources)
     used = set(claim_refs({key: value.model_dump() for key, value in result.items()
                           if isinstance(value, BaseModel)}))
-    used.update(ref for item in [*news, *relations, *pages.values()] for ref in claim_refs(item.model_dump()))
+    used.update(ref for item in [*news, *relations, *background, *pages.values()] for ref in claim_refs(item.model_dump()))
     result['sources'] = [source for source in sources if source.id in used]
     return parse(MonitoringResults, result, 'results'), rejected, [index for index, _ in relation_items]

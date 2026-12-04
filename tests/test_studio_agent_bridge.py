@@ -70,7 +70,7 @@ def test_optional_mcp_tools_are_bounded(tmp_path):
                 "monitor_changes", "submit_text_source", "source_status", "monitor_relationships", "correct_relationships", "monitor_health", "material_package",
                 "monitor_observations", "monitor_event_states", "monitor_milestones", "monitor_concerns", "maintain_concern",
                 "tracked_questions", "write_question_assessment",
-                "submit_monitoring_results", "submit_monitoring_batch", "monitoring_round_context",
+                "submit_monitoring_results", "submit_monitoring_batch", "monitoring_round_context", "review_monitoring_coverage",
                 "monitoring_result_history", "current_monitoring_result",
                 "monitoring_scope", "update_monitoring_scope",
             }
@@ -140,3 +140,48 @@ def test_private_connection_file_rejects_remote_endpoint(tmp_path, monkeypatch):
     monkeypatch.setenv('PROJECT_WATCH_AGENT_CONFIG', str(path))
     with pytest.raises(AgentClientError, match='missing or invalid'):
         client_from_env()
+
+
+def test_failed_batch_mcp_distinguishes_version_conflict_from_transport_failure(tmp_path):
+    pytest.importorskip("mcp")
+    from mcp import Client
+    from test_studio_agent_results import payload
+
+    _, web, pid, grant = setup_app(tmp_path)
+    seen = []
+
+    def transport(method, url, headers, body):
+        if method == 'POST' and seen.count(200) >= 1:
+            raise TimeoutError
+        response = web.request(method, url, headers=headers, content=body)
+        seen.append(response.status_code)
+        return response.status_code, response.content
+
+    client = AgentClient("http://localhost", grant["instance_id"], pid, grant["token"], transport=transport)
+
+    async def exercise():
+        async with Client(build_studio_mcp_server(client)) as connection:
+            version = web.get(f'/api/studio/projects/{pid}').json()['project']['config_version']
+            stale = await connection.call_tool('submit_monitoring_batch', {'results': payload(version + 1)})
+            assert not stale.is_error and stale.structured_content['saved'] is False
+            assert stale.structured_content['http_status'] == 409
+            body = payload(version)
+            body['sources'][0]['read_scope'] = 'partial'
+            body['background'] = [{'direction': 'company', 'refs': ['N1']}]
+            corrected = await connection.call_tool('submit_monitoring_batch', {'results': body})
+            assert corrected.structured_content['saved'] is True
+            args = {'operation_ids': [corrected.structured_content['operation_id']]}
+            result = await connection.call_tool('review_monitoring_coverage', args)
+            coverage = result.structured_content
+            assert coverage['status'] == 'partial' and coverage['supplement_allowed']
+            assert coverage['missing'] == ['technology', 'competitor', 'chain', 'industry', 'policy']
+            repeated = await connection.call_tool('review_monitoring_coverage', args)
+            assert not repeated.structured_content['supplement_allowed']
+            unknown = await connection.call_tool('submit_monitoring_batch', {'results': body})
+            assert unknown.is_error and not unknown.structured_content
+            for review_args in (args, {'operation_ids': ['different-session']}):
+                bad = await connection.call_tool('review_monitoring_coverage', review_args)
+                assert bad.structured_content == {'status': 'unknown', 'missing': [], 'supplement_allowed': False}
+
+    asyncio.run(exercise())
+    assert seen == [409, 200, 200, 200]

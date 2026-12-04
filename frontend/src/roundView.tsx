@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, type AnalysisCoverage, type ProjectRound, type RoundFigures, type RoundQuality, type RoundStage } from "./api";
+import { api, FOUNDATION_LABELS, type AnalysisCoverage, type ProjectRound, type RoundFigures, type RoundQuality, type RoundStage } from "./api";
 import { useToast } from "./motion";
 import { SOURCE_NAMES } from "./CollectionSources";
 import { useVisiblePoll } from "./Operational";
@@ -14,6 +14,7 @@ function collectLine(stage: RoundStage | null): string {
   if (stage.status === "failed") return "收录未完成，已收录的内容保留";
   const result = stage.result;
   if (!result) return "已结束";
+  if (result.foundation?.remaining.length) return "已收录资料 · 基础资料待补";
   const failed = result.outcomes?.failed ?? 0;
   return result.status === "complete" ? "全部来源已收录"
     : failed ? `部分完成 · ${failed} 个来源暂不可用` : "部分完成";
@@ -55,6 +56,7 @@ export function RoundProgress({ projectId, onReload }: { projectId: string; onRe
   const finished = data.report?.finished_at ?? data.analyze?.finished_at ?? data.collect?.finished_at;
   if (!data.collect) return null;  // never collected: the work state above already says so
   const failed = [data.collect, data.analyze].some(stage => stage?.status === "failed");
+  const gaps = data.collect.result?.foundation?.remaining.map(direction => FOUNDATION_LABELS[direction]).filter(Boolean) ?? [];
   const body = <>
     <dl>
       <div><dt>收录</dt><dd>{collectLine(data.collect)}{counts.length > 0 && <span className="muted"> · {analysed ? "已确认" : "已收录"} {counts.join(" · ")}</span>}
@@ -62,6 +64,7 @@ export function RoundProgress({ projectId, onReload }: { projectId: string; onRe
       <div><dt>分析</dt><dd>{analyzeLine(data.analyze, data.collect)}</dd></div>
       {finished && !data.running && <div><dt>完成</dt><dd className="muted">{relTime(finished)}</dd></div>}
     </dl>
+    {gaps.length > 0 && <p className="small muted">本轮资料缺口 {gaps.join("、")}</p>}
     {data.analyze?.result?.coverage && <p className="small muted">{coverageLine(data.analyze.result.coverage)}
       {data.analyze.result.coverage.excluded.length > 0 && ` · ${data.analyze.result.coverage.excluded.length} 份未纳入（待核实、不相关、无正文或无权限）`}</p>}
     {data.can_reanalyze && <Reanalyze projectId={projectId} onQueued={() => { reload(); onReload(); }} />}
@@ -74,7 +77,7 @@ export function RoundProgress({ projectId, onReload }: { projectId: string; onRe
   const partial = data.collect.result && data.collect.result.status !== "complete";
   return <details className="round-view-fold">
     <summary className="small"><span className="muted">最近一次更新 · {data.analyze ? analyzeLine(data.analyze, data.collect) : collectLine(data.collect)}
-      {partial && " · 部分来源暂不可用"}</span>{warnings > 0 && <span className="round-view-warn"> · {warnings} 项需注意</span>}</summary>
+      {partial && (gaps.length ? " · 基础资料待补" : " · 部分来源暂不可用")}</span>{warnings > 0 && <span className="round-view-warn"> · {warnings} 项需注意</span>}</summary>
     <section className="round-view">{body}</section>
   </details>;
 }

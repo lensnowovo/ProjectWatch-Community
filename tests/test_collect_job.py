@@ -384,3 +384,84 @@ def test_an_unrelated_connection_backoff_does_not_make_rate_limited_sources_offl
     result = JobExecution(pipeline.store, resumed).read_checkpoint(collect_job.RESULT)
     assert result['status'] == 'failed'
     assert len(sent) == attempts
+
+
+@pytest.mark.parametrize('shared_source', [False, True])
+def test_api_foundation_only_supplements_missing_directions_and_recovers_without_new_calls(env, monkeypatch, shared_source):
+    from project_watch.studio import collection_foundation
+    from project_watch.studio.http import HttpError
+
+    pipeline, pid, _sent, _ = env
+    attempts = []
+    original = collect_job.CollectionSources.collect
+
+    def collect(self, unit):
+        if unit['source'] not in ('search', collection_foundation.SOURCE):
+            return original(self, unit)
+        key = (unit['target_id'].startswith('foundation:'), unit['category'])
+        attempts.append(key)
+        if key == (False, 'competitor'):
+            raise HttpError('unknown_not_resent' if shared_source else 'request_outcome_unknown')
+        content = []
+        if key in ((False, 'company'), (False, 'policy'), (True, 'chain')):
+            content = [{'title': f"Synthetic {unit['category']} source", 'source': 'fixture',
+                        'url': f"https://public.example/{unit['category']}",
+                        'snippet': 'Fixture excerpt', 'published_at': '2024-10-10'}]
+        if shared_source and key == (False, 'industry'):
+            content = [{'title': 'Synthetic company source', 'source': 'fixture',
+                        'url': 'https://public.example/company', 'snippet': 'Fixture excerpt',
+                        'published_at': '2024-10-10'}]
+        return dict(items=content, request_ids=[unit['id']], truncated=False)
+
+    def read_bodies(pipeline, execution, collectors, *, unit_ids=None):
+        with closing(execution.store._connect()) as db:
+            records = db.execute("SELECT o.unit_id,i.id,i.category FROM studio_collection_observations o "
+                                 "JOIN studio_items i ON i.id=o.item_id WHERE o.job_id=?", (execution.job['id'],)).fetchall()
+        for row in records:
+            if row['category'] in ('company', 'policy', 'chain') and (unit_ids is None or row['unit_id'] in unit_ids):
+                status = 'search_summary' if row['category'] == 'policy' else 'partial_body'
+                execution.store.save_body(row['id'], status, 'Content present and originally published in 2024.')
+        return {'read': 1}
+
+    def publisher_body(execution, reader, url):
+        assert url == 'https://public.example/chain'
+        attempts.append(('body', 'chain'))
+        return {'status': 'article_body', 'text': 'A 2024 primary-source partnership announcement.'}
+
+    monkeypatch.setattr(collection_foundation, 'read_page', publisher_body)
+    monkeypatch.setattr(collect_job.CollectionSources, 'collect', collect)
+    monkeypatch.setattr(collect_job, 'read_bodies', read_bodies)
+    pipeline.store.enqueue(pid, 'collect', input_version='created:' + now())
+    job = pipeline.store.claim()
+    pipeline.run(job)
+    execution = JobExecution(pipeline.store, job)
+    selection = execution.read_checkpoint(collection_foundation.SELECTION)
+    extra_company = ['company'] if shared_source else []
+    assert selection['missing_before'] == [*extra_company, 'competitor', 'chain', 'industry', 'policy', 'technology']
+    supplemented = [*extra_company, 'chain', 'industry', 'policy', 'technology']
+    assert {c for extra, c in attempts if extra is True} == set(supplemented)
+    assert all(attempts.count((True, c)) == 1 for c in supplemented)
+    result = execution.read_checkpoint(collect_job.RESULT)
+    assert result['status'] == 'partial'
+    assert result['foundation'] == {'remaining': [*extra_company, 'competitor', 'industry', 'policy', 'technology'],
+                                    'supplement': 'done'}
+    assert result['outcomes']['failed' if shared_source else 'unknown'] >= 1
+    with closing(pipeline.store._connect()) as db:
+        assert not db.execute("SELECT 1 FROM studio_items WHERE project_id=? AND url=?", (pid, 'https://public.example/chain')).fetchone()
+        assert db.execute("SELECT COUNT(*) FROM studio_evidence_heads WHERE project_id=? AND source_key LIKE 'agent-background:%'", (pid,)).fetchone()[0] == 1
+    assert any(j['kind'] == 'analyze' and j['input_version'] == 'collect:' + job['id'] for j in pipeline.store.jobs(pid))
+    before = len(attempts)
+    pipeline.run(job)
+    assert len(attempts) == before
+
+
+def test_api_foundation_respects_owner_search_selection(env):
+    from project_watch.studio import collection_foundation, collection_targets
+
+    pipeline, pid, sent, _ = env
+    collection_targets.decide_source(pipeline.store, pid, adapter='search', selection='disabled',
+                                     reason='合成用户选择关闭网页搜索', expected_version=0)
+    execution = run_collect(pipeline, pid)
+    assert not queries(sent, 'www.bing.com')
+    assert execution.read_checkpoint(collection_foundation.SELECTION)['plan']['units'] == []
+    assert execution.read_checkpoint(collect_job.RESULT)['foundation']['supplement'] == 'skipped'

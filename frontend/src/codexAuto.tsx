@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, type AgentAuto, type AgentRun } from "./api";
+import { api, FOUNDATION_LABELS, type AgentAuto, type AgentRun } from "./api";
 import { useVisiblePoll } from "./Operational";
 import { ErrorNote, relTime } from "./ui";
 import "./codexAuto.css";
@@ -8,13 +8,13 @@ import "./codexAuto.css";
 const OUTCOME: Record<AgentRun["status"], string> = {
   queued: "排队中", running: "正在研究", done: "已停止", failed: "未完成", unknown: "中途停止", cancelled: "已取消",
 };
-
 function analyzing(run?: AgentRun | null) {
   return run?.analysis?.status === "queued" || run?.analysis?.status === "running";
 }
 
 function outcome(run: AgentRun) {
   if (analyzing(run)) return "采集完成 · 正在分析";
+  if (run.status === "done" && run.foundation?.remaining.length) return "已保存结果 · 基础资料待补";
   if (run.analysis?.outcome === "complete") return "更新完成";
   if (run.analysis) return "已保存结果 · 分析未完成";
   if (run.status !== "done") return run.delivery?.state === "partial"
@@ -25,13 +25,16 @@ function outcome(run: AgentRun) {
 }
 
 function RunDetails({ run }: { run: AgentRun }) {
-  const { analysis, delivery, trace } = run;
+  const { analysis, delivery, foundation, trace } = run;
   const notes = [...new Set(delivery?.research_notes?.length ? delivery.research_notes : [run.summary].filter(Boolean))];
   return <details><summary>运行详情</summary>
     {delivery && delivery.state !== "unverified" && <p>
       {delivery.news} 条动态 · {delivery.brief ? "有整体研判" : "无整体研判"} · {delivery.pages.length} 页摘要 · {delivery.judgments.length} 项分项 · {delivery.relations} 个产业链对象
     </p>}
     {analysis && <p>分析已更新 {analysis.pages.length} 页摘要 · {analysis.judgments.length} 项分项</p>}
+    {!!foundation?.remaining.length && <p>本轮资料缺口 {foundation.remaining.map(
+      direction => FOUNDATION_LABELS[direction]).filter(Boolean).join("、")}</p>}
+    {foundation?.supplement === "failed" && <p>定向补查未完成</p>}
     {trace && <p>{trace.web_searches} 次搜索 · {trace.rejected_writes} 次写回未保存</p>}
     {run.input_tokens != null && <p>
       输入 {run.input_tokens.toLocaleString()} token
@@ -108,7 +111,8 @@ export function CodexAutoStatus({ projectId, codex }: { projectId: string; codex
   return <div className="codex-auto muted small">
     {auto.active ? <span className="codex-live">
       <span className="scope-running" aria-hidden="true" />
-      {auto.active.status === "queued" ? "采集排队中" : `正在采集 · 开始于 ${relTime(auto.active.started_at)}`}
+      {auto.active.status === "queued" ? "采集排队中" : auto.active.foundation?.supplement === "running"
+        ? "正在补查资料" : `正在采集 · 开始于 ${relTime(auto.active.started_at)}`}
       <button className="btn btn-ghost btn-sm" onClick={stop}>停止</button>
     </span> : last && <span>
       上次{outcome(last)} · {relTime(last.finished_at ?? last.created_at)}

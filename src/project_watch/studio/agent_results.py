@@ -237,7 +237,7 @@ def submit(service, project_id, body, token, *, plan=None, draft_hash=None, reje
         company = [project['legal_name'], project['short_name'], *json.loads(project['aliases'] or '[]')]
         ts = now()
         origin = {'kind':'agent', 'producer':body.producer, 'received_at':ts}
-        from project_watch.studio.agent_analysis import register_excerpt
+        from project_watch.studio.agent_analysis import register_background, register_excerpt
 
         event_ids = {}
         model_evidence = set()
@@ -330,6 +330,9 @@ def submit(service, project_id, body, token, *, plan=None, draft_hash=None, reje
             zip(relation_indices if relation_indices is not None else range(len(body.relations)), body.relations, strict=True),
             sources, [project['name'], *company],
         ) if body.relations else ([], [])
+        background = {(register_background(store, db, project_id, row.direction, sources[ref], project['website']),
+                       row.direction) for row in body.background for ref in row.refs}
+        model_evidence.update(background)
         record = {'id':uuid.uuid4().hex, 'producer':body.producer, 'actor':actor, 'received_at':ts,
                   'visibility':'internal' if internal else 'public', 'sources':sources,
                   'company':body.company.model_dump() if body.company else None,
@@ -340,13 +343,15 @@ def submit(service, project_id, body, token, *, plan=None, draft_hash=None, reje
                           for n in body.news]}
         if body.pages:
             record['pages'] = {key: page.model_dump(mode='json') for key, page in body.pages.items()}
+        if background:
+            record['background'] = sorted(background)
         if model_evidence:
             record['model_evidence'] = sorted(model_evidence)
         if body.research_notes:
             record['research_notes'] = body.research_notes
         if relations:
             record['relation_ids'] = relations
-        if not (body.news or body.company or body.brief or body.deep or body.pages or relations):
+        if not (body.news or body.company or body.brief or body.deep or body.pages or relations or background):
             return {'instance_id':service.instance_id, 'schema_version':1, 'project_id':project_id,
                     'saved': False, 'rejected': [*rejected, *relation_rejected]}
         _state(db, f'agent_result_batch:{project_id}:{record["id"]}', record)
@@ -359,7 +364,7 @@ def submit(service, project_id, body, token, *, plan=None, draft_hash=None, reje
                    'operation_id':uuid.uuid4().hex,'version':project['config_version']+1,
                    'saved':True,'operation_status':'completed','job_status':'not_requested','job_id':None,
                    'batch_id':record['id'],'news_count':len(event_ids),'actor':actor}
-        if draft_hash or body.pages or relations:
+        if draft_hash or body.pages or relations or background:
             receipt.update(pages=list(body.pages), judgment_sections=judgment_sections(record),
                            scope_version=scope_version(db, project_id, grant['allow_internal']),
                            relations_count=len(relations), rejected=[*rejected, *relation_rejected])
@@ -423,6 +428,34 @@ def judgment_sections(record):
     return [section for section, fields in evidence_fields.items() if (part := deep.get(section))
             and part.get('summary') and any(part.get(field) for field in fields)]
 
+
+def run_operation(db, project_id, receipt, started_at):
+    operation_id = receipt.get('operation_id')
+    if not isinstance(operation_id, str) or not operation_id:
+        return None
+    operation = db.execute('SELECT receipt,created_at FROM studio_operations WHERE operation_id=? AND project_id=?',
+                           (operation_id, project_id)).fetchone()
+    if not operation or operation['created_at'] < started_at:
+        return None
+    saved = json.loads(operation['receipt'])
+    return saved if saved == receipt else None
+
+
+def confirmed_result_batch(db, project_id, receipt, started_at):
+    saved = run_operation(db, project_id, receipt, started_at)
+    if saved and isinstance(saved.get('batch_id'), str):
+        return _get(db, f'agent_result_batch:{project_id}:{saved["batch_id"]}')
+    return None
+
+
+def confirmed_public_batches(db, project_id, receipts, started_at):
+    """Resolve the collector's receipts to public batches written during this run."""
+    seen = set()
+    for receipt in receipts:
+        batch = confirmed_result_batch(db, project_id, receipt, started_at)
+        if batch and batch['visibility'] == 'public' and batch['id'] not in seen:
+            seen.add(batch['id'])
+            yield batch
 
 def round_delivery(store, project_id, receipts):
     """Associate this process's confirmed writebacks with persisted operation receipts."""

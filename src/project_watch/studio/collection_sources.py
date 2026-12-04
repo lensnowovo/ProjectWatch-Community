@@ -5,6 +5,7 @@ from contextlib import closing
 from copy import copy
 from urllib.parse import urlsplit
 
+from project_watch.studio.collection_foundation import SOURCE as FOUNDATION
 from project_watch.studio.collection_pages import clinical_page, cninfo_page, openalex_page
 from project_watch.studio.europepmc import page as europepmc_page
 from project_watch.studio.http import Http, HttpError
@@ -38,7 +39,7 @@ class CollectionSources:
     def capabilities(self):
         ready = 'available' if self.collectors.has_search else 'not_configured'
         # News needs no key: Bing News RSS always, a configured search service in addition.
-        return ({'search': 'available'} | dict.fromkeys(('patent_search', 'cn_regulatory'), ready)
+        return ({'search': 'available', FOUNDATION: 'available'} | dict.fromkeys(('patent_search', 'cn_regulatory'), ready)
                 | dict.fromkeys(('openalex_topic', 'openalex_author', 'openalex_affiliation',
                                  'clinical_sponsor', 'clinical_term', 'cninfo',
                                  'europepmc_affiliation', 'europepmc_topic', 'europepmc_patent', 'google_patent'), 'available'))
@@ -69,6 +70,9 @@ class CollectionSources:
         try:
             if source == 'search':
                 items = self.collectors.news(unit['query'], search_count=10 if self.collectors.has_search else 0)
+            elif source == FOUNDATION:
+                items = (self.collectors.web_search(unit['query']) if self.collectors.has_search
+                         else self.collectors.news(unit['query']))
             elif source == 'patent_search':
                 items = self.collectors.patents(unit['query'])
             elif source == 'cn_regulatory':

@@ -1007,7 +1007,7 @@ class StudioStore:
         with closing(self._connect()) as db:
             rows = db.execute(
                 f"""SELECT * FROM studio_items WHERE project_id=? AND triaged=0 AND body_status=''
-                AND category IN ('company', 'competitor', 'industry', 'policy')
+                AND category IN ('company', 'competitor', 'chain', 'industry', 'policy')
                 ORDER BY {_NEWS_ORDER}""",
                 (project_id,)).fetchall()
         return [dict(r) for r in rows]

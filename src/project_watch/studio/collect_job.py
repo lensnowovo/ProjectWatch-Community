@@ -12,7 +12,7 @@ import re
 from contextlib import closing
 from datetime import date
 
-from project_watch.studio import collection_targets, query_names
+from project_watch.studio import collection_foundation, collection_targets, query_names
 from project_watch.studio.collection_ingest import CollectionIngest
 from project_watch.studio.collection_ledger import STAGE, SUPPLEMENT_PREFIX, CollectionLedger
 from project_watch.studio.collection_plan import make_plan
@@ -224,6 +224,7 @@ def freeze(pipeline, execution, *, mode):
     due = [w['id'] for w in pipeline.monitoring_plan.due(pid, cycle=execution.job['id'])
            if w.get('visibility') == 'public']
     frozen = dict(protocol=1, mode=mode, at=now(), names=names, exploration=exploration,
+                  **({'foundation_review': True} if mode == 'first' else {}),
                   project={'id': pid, 'legal_name': names[0], 'name': names[0], 'website': project.get('website')},
                   public_plan=public_plan, watches=watches, due_ids=due,
                   source_decisions=collection_targets.source_decisions(pipeline.store, pid))
@@ -287,6 +288,39 @@ def read_bodies(pipeline, execution, collectors):
             "AND json_extract(i.extra,'$.body_prefilter.unassessed') IS NOT NULL",
             (execution.job['id'],)).fetchone()[0]
     return {'read': read, 'candidates': len(ids), **({'prefilter_unassessed': unassessed} if unassessed else {})}
+
+
+def _supplement(pipeline, execution, frozen, plan, rows, sources, guard):
+    review = collection_foundation.freeze(execution, frozen, plan, rows)
+    followup = review['plan']
+    if not followup['units']:
+        return [], dict(remaining=collection_foundation.missing(execution, plan),
+                        supplement='skipped' if review['missing_before'] else 'not_needed'), 0
+    pipeline.store.set_stage(execution.job['id'], '补查公开资料')
+    ledger = CollectionLedger(execution, followup, stage=collection_foundation.STAGE)
+    reader = pipeline.reader()
+
+    def keep(unit, items):
+        guard()
+        return collection_foundation.save_background(execution, reader, unit, items)
+
+    coverage = settle_not_sent(ledger, run_collection(ledger, collect=sources.collect, ingest=keep, guard=guard),
+                               offline_retry=False)
+    receipts = ledger.receipts
+    status = _supplement_status(receipts)
+    return coverage['rows'], dict(remaining=collection_foundation.missing(execution, plan, ledger),
+                                  supplement=status), sum(r.get('saved_count', 0) for r in receipts)
+
+
+def _supplement_status(receipts):
+    from project_watch.studio.step_outcomes import ISOLATABLE
+
+    errors = {error for receipt in receipts for error in receipt.get('read_errors', ())}
+    if any(receipt['outcome'] == 'unknown' for receipt in receipts) or errors & ISOLATABLE:
+        return 'unknown'
+    if any(receipt['outcome'] != 'success' for receipt in receipts) or errors:
+        return 'failed'
+    return 'done'
 
 
 def _record_health(pipeline, pid, rows):
@@ -362,12 +396,20 @@ def run(pipeline, execution, *, mode='refresh'):
         bodies = read_bodies(pipeline, execution, collectors)
         execution.checkpoint(BODIES, bodies)
     rows = coverage['rows'] + (extra['rows'] if extra else [])
+    foundation, supplement_read = None, 0
+    if frozen.get('foundation_review'):
+        foundation_rows, foundation, supplement_read = _supplement(
+            pipeline, execution, frozen, plan, rows, sources, guard)
+        rows += foundation_rows
     outcomes = [r['outcome'] for r in rows if r['capability'] == 'available' and r['outcome'] != 'not_due']
     status = ('failed' if outcomes and all(o in ('failed', 'unknown') for o in outcomes)
               else 'complete' if all(o == 'success' for o in outcomes) else 'partial')
+    if foundation and foundation['remaining'] and status == 'complete':
+        status = 'partial'
     result = dict(status=status, finished_at=now(), sources=len(rows),
+                  **({'foundation': foundation} if foundation else {}),
                   outcomes={o: outcomes.count(o) for o in set(outcomes)}, patent_documents=numbers,
-                  bodies_read=bodies.get('read', 0),
+                  bodies_read=bodies.get('read', 0) + supplement_read,
                   **({'prefilter_unassessed': bodies['prefilter_unassessed']}
                      if bodies.get('prefilter_unassessed') else {}),
                   not_collected=[dict(source=r['source'], outcome=r['outcome'], reason=(r['reason'] or '')[:80])

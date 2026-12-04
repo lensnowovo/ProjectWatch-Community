@@ -65,7 +65,7 @@ KIND_PHASE = {'collect': 'collect', 'analyze': 'judge', 'report': 'judge', 'brie
 
 
 def project_jobs(store, project_id, *, worker='running'):
-    """All active jobs and the last terminal job per kind, without lease secrets.
+    """Active jobs and the latest terminal jobs by kind and summary scope, without lease secrets.
 
     A small recent-history limit must not hide a still-unresolved older failure.
     """
@@ -74,7 +74,14 @@ def project_jobs(store, project_id, *, worker='running'):
     with closing(store._connect()) as db:
         rows = db.execute(f"""WITH ranked AS (
             SELECT j.*, ROW_NUMBER() OVER (
-                PARTITION BY kind, CASE WHEN status IN ('done','failed') THEN 'terminal' ELSE id END
+                PARTITION BY kind, CASE
+                    WHEN status NOT IN ('done','failed') THEN id
+                    WHEN kind IN ('page_summary','internal_page_summary') AND input_version LIKE 'page:%' THEN input_version
+                    WHEN kind='page_summary' AND input_version LIKE 'competition-summary:%' THEN 'page:competition'
+                    WHEN kind='analyze' AND input_version LIKE 'agent-analysis:%' THEN COALESCE((
+                        SELECT json_extract(c.data,'$.pages') FROM studio_job_checkpoints c WHERE c.job_id=j.id
+                        AND c.stage='agent-analysis-input-v1'), 'agent-analysis')
+                    ELSE 'terminal' END
                 ORDER BY COALESCE(finished_at,created_at) DESC, created_at DESC, id DESC
             ) AS rn FROM studio_jobs j WHERE project_id=?
         ) SELECT * FROM ranked WHERE rn=1 OR EXISTS (SELECT 1 FROM studio_job_calls c
@@ -83,9 +90,42 @@ def project_jobs(store, project_id, *, worker='running'):
         dismissed = {r[0].removeprefix('task_dismissed:') for r in db.execute(
             "SELECT key FROM studio_state WHERE key LIKE 'task_dismissed:%'")}
         return [{**{key: row[key] for key in ('id', 'kind', 'status', 'stage', 'error', 'created_at', 'finished_at')},
+                 **summary_progress(db, row),
                  'summary_subject': (row['input_version'][5:] if row['input_version'].startswith('page:') else
                                      'competition' if row['input_version'].startswith('competition-summary:') else None),
                  'dismissed': row['id'] in dismissed, 'runtime': projection(db, row, worker=worker)} for row in rows]
+
+
+def summary_progress(db, job):
+    from project_watch.studio import agent_analysis
+    from project_watch.studio.execution import JobExecution
+
+    hybrid = agent_analysis.is_job(dict(job))
+    if not hybrid and job['kind'] not in ('page_summary', 'internal_page_summary'):
+        return {}
+    execution = JobExecution(None, {'id': job['id']})
+    targets = execution.read_checkpoint('page-summary-v2:targets', db=db)
+    if not targets and hybrid:
+        targets = (execution.read_checkpoint(agent_analysis.INPUT, db=db) or {}).get('pages')
+    if not targets:
+        return {}
+    result = execution.read_checkpoint('page-summary-v2:result', db=db)
+    outcomes = (result or {}).get('pages', {})
+    published = set((result or {}).get('published', ()))
+    if not result and db.execute("SELECT 1 FROM sqlite_master WHERE name='studio_insight_heads'").fetchone():
+        # A page head can be committed before the enclosing job yields or fails.
+        published = {row[0].removeprefix('page-summary:') for row in db.execute(
+            "SELECT h.artifact_key FROM studio_insight_heads h JOIN studio_insight_versions v ON v.id=h.version_id "
+            "WHERE h.project_id=? AND h.artifact_key LIKE 'page-summary:%' AND json_extract(v.record,'$.job_id')=?",
+            (job['project_id'], job['id'])).fetchall()}
+    states = {'rejected': 'unverified', 'approved': 'unverified', 'repaired_approved': 'unverified',
+              'failed': 'failed', 'unchanged': 'unchanged',
+              'no_material': 'incomplete' if (result or {}).get('draft_failure') else 'no_material'}
+    default = {'failed': 'failed', 'done': 'unverified'}.get(job['status'], 'pending')
+    if result and result.get('status') == 'no_material':
+        default = 'no_material'
+    return {'summary_pages': {page: 'published' if page in published else states.get(outcomes.get(page), default)
+                              for page in targets}}
 
 
 def active_projections(store, *, worker='running'):

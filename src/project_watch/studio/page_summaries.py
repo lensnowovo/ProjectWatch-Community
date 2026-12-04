@@ -266,15 +266,21 @@ def review_payload(page, value, rows, sources):
                'evidence': {r: {k: v for k, v in s.items() if k != 'text'} for r, s in sources.items()}}
 
 
-def review_instruction(page, legacy=False):
+def review_instruction(page, legacy=False, *, brief_progress=False):
     instruction = judgment_review.SYSTEM + '\n每个字段还必须符合本页内容要求：' + CONTRACTS[page] + '\n仅包含资料数量、流程、阅读建议，或属于其他页的内容，判为 insufficient。'
     if not legacy:
         instruction += '每个字段必须逐条核对主体、时间、实验条件与参数。每项 check 增加 standalone 布尔值，仅当脱离其他字段也能明确主体、事件和必要条件时为 true。'
+    if page == 'brief' and brief_progress >= 2:
+        instruction += ('\n整体研判的第二句可能是在已发生事实基础上解释阶段，或提出后续跟踪点。'
+                        '区分事实与观察。对已中标项目跟踪验收、对已披露研发项目跟踪验证，'
+                        '如果引用逐字支持该项目已到的阶段，且句子没有暗示后续结果已发生、没有引入新事实，'
+                        '可以判 supported 和 direct，引用这项进展的原文。'
+                        '不把一个公司的进展外推为整体领先，不把中标、演示或融资升级成收入、量产或研发结果。')
     return instruction
 
 
-def _support(page, candidate, reviewer, payload, *, legacy=False, competition_editorial=False):
-    instruction = review_instruction(page, legacy)
+def _support(page, candidate, reviewer, payload, *, legacy=False, competition_editorial=False, brief_progress=False):
+    instruction = review_instruction(page, legacy, brief_progress=brief_progress)
     if competition_editorial and page == 'competition':
         instruction += '\n' + COMPETITION_EDITORIAL
         instruction += (' 首句 check 只有直接说出公司影响时才设 impact_first: true。'
@@ -338,13 +344,16 @@ class ClaimVerdicts:
     def __init__(self, execution):
         self.execution = execution
         self.responses = {}  # support reviews made while prefetching, reused by the page's own review
-        self.competition_editorial = (execution.read_checkpoint(EXECUTION_PROTOCOL) or {}).get('competition_editorial', False)
+        protocol = execution.read_checkpoint(EXECUTION_PROTOCOL) or {}
+        self.competition_editorial = protocol.get('competition_editorial', False)
+        self.brief_progress = protocol.get('brief_progress', False)
 
     def support(self, page, candidate, reviewer, payload):
         key = digest([page, candidate])
         if key not in self.responses:
             self.responses[key] = _support(page, candidate, reviewer, payload,
-                                           competition_editorial=self.competition_editorial)
+                                           competition_editorial=self.competition_editorial,
+                                           brief_progress=self.brief_progress)
         return self.responses[key]
 
     def get(self, key):
@@ -490,9 +499,10 @@ def prefetch_verdicts(pairs, sources, reviewer, verdicts, guard, hold):
 def _candidate_signature(execution, context, page, candidate, sources, binding):
     from project_watch.studio import review_source_traversal as traversal
 
+    brief_progress = (execution.read_checkpoint(EXECUTION_PROTOCOL) or {}).get('brief_progress', False) if page == 'brief' else False
     scope = [execution.job['project_id'], execution.job['id'], execution.job['kind'],
              context, sources, page, candidate, binding, CONTRACTS[page],
-             review_instruction(page), judgment_review.VERSION, traversal.PROTOCOL,
+             review_instruction(page, brief_progress=brief_progress), judgment_review.VERSION, traversal.PROTOCOL,
              traversal.COUNTER_SYSTEM, traversal.METRIC_SCOPE,
              execution.read_checkpoint('analysis_review_sources_v1'), 'support-first-v1']
     return digest(scope)
@@ -512,6 +522,12 @@ def candidate_reviews(execution, context, page, candidates, sources, reviewer, b
     def fresh(pending):
         for candidate, outcome in grouped_outcomes(page, pending, sources, reviewer, verdicts):
             guard()
+            if page == 'brief' and outcome['status'] == 'approved':
+                focus = execution.read_checkpoint(page_drafting.BRIEF_FOCUS) or {}
+                selected = outcome.get('selected')
+                if selected is not None and not page_drafting.brief_has_progress(selected['sentences'], focus):
+                    outcome = {**outcome, 'status': 'rejected',
+                               'issues': [*outcome.get('issues', []), {'code': 'brief_missing_recent_lead'}]}
             signature = _candidate_signature(execution, context, page, candidate, sources, binding)
             execution.checkpoint_chunked(PROTOCOL + ':candidate:' + signature[:32],
                                          {'signature': signature, 'outcome': outcome})
@@ -665,12 +681,7 @@ def read(store, pid):
     return result
 
 
-def select_context(store, pid, context, targets):
-    """Use the same reviewed professional material scope as the research pages.
-
-    An explicit professional-only acceptance run cannot accidentally summarize
-    company news as a paper. No row-count truncation is applied.
-    """
+def _professional_scope(store, pid, targets):
     from project_watch.studio.research_sources import _rows
 
     categories = {'trials': 'trial', 'papers': 'paper', 'patents': 'patent'}
@@ -683,7 +694,20 @@ def select_context(store, pid, context, targets):
             professional_ids.update(ids)
             if row['review'] == 'confirmed' and row['category'] in {categories[t] for t in targets if t in categories}:
                 accepted_ids.update(ids)
-    professional_only = all(t in categories for t in targets)
+    return professional_ids, accepted_ids
+
+
+def verify_page_selection(store, pid, sources, targets):
+    professional_ids, accepted_ids = _professional_scope(store, pid, targets)
+    excluded = professional_ids - accepted_ids
+    if any(source['evidence_version_id'] in excluded for source in sources.values()):
+        raise material_snapshot.NotPermitted('frozen professional evidence is no longer confirmed')
+
+
+def select_context(store, pid, context, targets):
+    # An explicit professional-only run must not summarize company news as research.
+    professional_ids, accepted_ids = _professional_scope(store, pid, targets)
+    professional_only = all(page in ('trials', 'papers', 'patents') for page in targets)
     materials = [m for m in context['materials']
                  if m['evidence_version_id'] in accepted_ids or
                  (not professional_only and m['evidence_version_id'] not in professional_ids)]
@@ -726,9 +750,18 @@ def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=No
         fresh = not sent and execution.read_checkpoint(page_drafting.MODE) is None
         if fresh or shared_llm is not None:
             binding = model_binding(shared_llm.config) if shared_llm is not None else pipeline.model_binding()
+            analysis_protocol = execution.read_checkpoint(analyze_job.PROTOCOL) or {}
+            company_reading = not internal and (fresh or (shared_llm is not None and
+                                                          analysis_protocol.get('shared_public_v2')))
+            brief_progress = 0
+            if not internal:
+                brief_progress = (analysis_protocol.get('brief_progress', 0) if shared_llm is not None
+                                  else 2 if fresh else 0)
             execution.checkpoint(EXECUTION_PROTOCOL, {'version': 1, 'binding': binding,
                                                      'peer_scope': targets == ('competition',), 'dated_claims': True,
-                                                     **({'competition_editorial': 3} if fresh and not internal else {})})
+                                                     **({'competition_editorial': 3} if fresh and not internal else {}),
+                                                     **({'company_reading': True} if company_reading else {}),
+                                                     **({'brief_progress': brief_progress} if brief_progress else {})})
     from project_watch.studio.review_source_traversal import freeze_scope
     freeze_scope(execution)
     protocol = execution.read_checkpoint(EXECUTION_PROTOCOL)
@@ -741,6 +774,11 @@ def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=No
             contracts['competition'] += COMPETITION_FACT_FIRST
         if competition_editorial >= 3:
             contracts['competition'] += page_drafting.DIRECT_COMPETITION_IMPACT
+    if (protocol or {}).get('company_reading'):
+        contracts = {**contracts,
+                     'brief': contracts['brief'] + ' 以已发生的公司变化为主，讲清现阶段和影响；依据只够一句就写一句。',
+                     'policy': contracts['policy'] + ' 具体说明文件覆盖的事项。仅从摘录判断范围，不外推整个监管框架。'
+                     '如正文没有写明发布日期，摘要省略日期，可通过来源查看。'}
     system = SYSTEM + judgment_review.DATED_GUIDANCE if not internal and (protocol or {}).get('dated_claims') else SYSTEM
     mode_key = PROTOCOL + ':retain-candidates'
     if original is None:
@@ -748,7 +786,9 @@ def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=No
         # Existing jobs keep their saved mode/targets and request identities.
         peer_refresh = execution.job.get('input_version', '').startswith('competition-summary:')
         page_drafting.freeze(execution, targets, CONTRACTS,
-                             allowed=modern and (whole or peer_refresh or shared_context is not None) and not internal,
+                             allowed=modern and (whole or peer_refresh or shared_context is not None or
+                                                 (bool(protocol.get('brief_progress')) and targets == ('brief',)))
+                             and not internal,
                              binding=protocol['binding'] if modern else None)
         execution.checkpoint(mode_key, True)
         execution.checkpoint(PROTOCOL + ':grouped', True)
@@ -775,7 +815,9 @@ def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=No
         # References rebuild the identical selection from the frozen snapshot (16 MB bound).
         context = analyze_job.freeze_selection(
             execution, PROTOCOL + ':selection', PROTOCOL + ':selection-refs', frozen,
-            lambda: (analyze_job.select(execution.store, pid, frozen) if shared_context is not None else
+            lambda: (analyze_job.materialize(frozen, shared['page_selection'])
+                     if shared and shared.get('page_selection') is not None else
+                     analyze_job.select(execution.store, pid, frozen) if shared_context is not None else
                      select_context(execution.store, pid, frozen, targets)))
         sources = section_analysis.numbered(context)
     if not sources:
@@ -794,6 +836,8 @@ def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=No
                 # Every frozen source can affect a verdict, including uncited
                 # counterevidence. Recheck the whole scope before cache/dispatch.
                 material_snapshot.read(execution.store, pid, snapshot['id'])
+                if shared and shared.get('page_selection') is not None:
+                    verify_page_selection(execution.store, pid, sources, targets)
             if internal:
                 if pipeline.model_binding() != context['binding']:
                     raise ValueError('internal summary provider binding changed')
@@ -829,7 +873,10 @@ def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=No
             draft, unchanged, failed, pools, unread = page_drafting.draft(
                 execution, llm, company, sources, targets, CONTRACTS, system, guard, validate=validate, prefix=PREFIX,
                 binding=protocol['binding'], writing_contracts=contracts, competition_fact_first=competition_editorial >= 2,
-                direct_impact=competition_editorial >= 3)
+                direct_impact=competition_editorial >= 3,
+                brief_aliases=([company['name'], company['legal_name'], project.get('short_name'),
+                                *(project.get('aliases') or ())]
+                               if (protocol or {}).get('brief_progress') and 'brief' in targets else ()))
             if unread:
                 # Pages were written from part of the material; the rest is read next time.
                 draft_failure = {'stage': page_drafting.EXTRACT, 'code': 'material_unread', 'unread': unread}

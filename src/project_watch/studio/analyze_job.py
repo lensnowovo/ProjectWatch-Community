@@ -338,6 +338,7 @@ AFFECTS = {
     'paper': ('technology',),
     'patent': ('technology', 'position'),
     'trial': ('technology', 'position', 'operations'),
+    'technology': ('technology',),
 }
 
 
@@ -903,7 +904,8 @@ def run(pipeline, execution):
                                   "WHERE j.project_id=? AND j.kind='analyze' AND j.input_version IN (?,?) LIMIT 1",
                                   (pid, 'collect:' + batch, 'redo:' + batch)).fetchone() if batch else None
         execution.checkpoint(PROTOCOL, {'version': 2, 'progressive_events': progressive and not previous,
-                                        'dated_claims': not previous})
+                                        'dated_claims': not previous,
+                                        **({'shared_public_v2': True, 'brief_progress': 2} if not previous else {})})
     freeze_review_protocol(execution, batch, fresh=fresh)
     from project_watch.studio.review_source_traversal import freeze_scope
     freeze_scope(execution)

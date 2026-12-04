@@ -111,3 +111,34 @@ def test_http_project_and_task_views_agree_without_dispatch(tmp_path):
         assert projects[0]['job_runtime']['state'] == 'blocked'
         assert 'lease_token' not in detail['jobs'][0]
     assert store.jobs(pid) == before
+
+
+def test_terminal_hybrid_summary_reports_only_written_heads_and_keeps_other_pages(tmp_path):
+    import json
+
+    service, pid = make_service(tmp_path / 'synthetic.sqlite3')
+    store = service.store
+    first = store.enqueue(pid, 'analyze', input_version='agent-analysis:first')
+    with closing(store._connect()) as db, db:
+        db.execute("UPDATE studio_jobs SET status='done',finished_at='2026-10-18' WHERE id=?", (first['id'],))
+        db.execute('INSERT INTO studio_job_checkpoints VALUES (?,?,?)',
+                   (first['id'], 'agent-analysis-input-v1', json.dumps({'pages': ['brief', 'external', 'policy']})))
+        db.execute('INSERT INTO studio_job_checkpoints VALUES (?,?,?)',
+                   (first['id'], 'page-summary-v2:result', json.dumps({'status': 'partial', 'published': ['external'],
+                    'pages': {'brief': 'no_material', 'external': 'approved', 'policy': 'rejected'},
+                    'draft_failure': {'code': 'material_unread'}})))
+    second = store.enqueue(pid, 'analyze', input_version='agent-analysis:second')
+    from project_watch.studio.insight_versions import initialize
+    assert {job['id']: job.get('summary_pages') for job in project_jobs(store, pid)}[second['id']] is None
+    initialize(store)
+    with closing(store._connect()) as db, db:
+        db.execute("UPDATE studio_jobs SET status='failed',finished_at='2026-10-19' WHERE id=?", (second['id'],))
+        db.execute('INSERT INTO studio_job_checkpoints VALUES (?,?,?)',
+                   (second['id'], 'agent-analysis-input-v1', json.dumps({'pages': ['competition', 'industry']})))
+        db.execute('INSERT INTO studio_insight_versions VALUES (?,?,?,?,?,?)',
+                   ('published', pid, 'page-summary:competition', 'test-fingerprint',
+                    json.dumps({'job_id': second['id']}), '2026-10-18'))
+        db.execute('INSERT INTO studio_insight_heads VALUES (?,?,?)', (pid, 'page-summary:competition', 'published'))
+    jobs = {job['id']: job.get('summary_pages') for job in project_jobs(store, pid)}
+    assert jobs[first['id']] == {'brief': 'incomplete', 'external': 'published', 'policy': 'unverified'}
+    assert jobs[second['id']] == {'competition': 'published', 'industry': 'failed'}
