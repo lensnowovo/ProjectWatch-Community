@@ -193,10 +193,15 @@ def attach_agent_routes(app: FastAPI, service: StudioApplication) -> None:
                 'instance_id':service.instance_id,'schema_version':1,'project_id':project_id}
 
     @app.get('/api/studio/agent/projects/{project_id}/results/context')
-    def context(project_id: str, request: Request):
+    def context(project_id: str, request: Request, review_coverage: bool = False,
+                operation_id: list[str] = Query(default=[])):
         evidence_scope(request, project_id)
-        return {'news': agent_results.recent_news_context(service.store, project_id),
-                'instance_id': service.instance_id, 'schema_version': 1, 'project_id': project_id}
+        result = {'instance_id': service.instance_id, 'schema_version': 1, 'project_id': project_id}
+        if review_coverage:
+            from project_watch.studio.agent_foundation import review_receipts
+
+            return {**result, 'coverage': review_receipts(service.store, project_id, operation_id)}
+        return {**result, 'news': agent_results.recent_news_context(service.store, project_id)}
 
     def submit_source(project_id, filename, stream, expected_version, idempotency_key, token):
         try:

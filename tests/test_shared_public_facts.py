@@ -69,3 +69,38 @@ def test_prompt_example_uses_registered_targets_and_fields():
     assert judgment['field'] in section_drafting.FIELDS[judgment['section']]
     assert page['section'] in page_summaries.PUBLIC_CONTRACTS
     assert page['field'] == 'facts'
+
+
+def test_page_scope_uses_only_identical_fragments_even_when_renumbered():
+    from project_watch.studio.shared_public_facts import batches, page_scope
+
+    pages = {'S1': MATERIALS['S2']}
+    mapping = page_scope(MATERIALS, pages)
+    assert mapping == {'S1': 'S2'}
+    ((originals, judgments, groups),) = batches(
+        MATERIALS, {'materials': 4, 'chars': 100}, page_refs=mapping.values())
+    assert originals == MATERIALS and judgments == ['S1', 'S2'] and groups == [['S2']]
+    assert page_scope(MATERIALS, {'S1': {'text': '第二段原文内容有所更正。'}}) is None
+    assert page_scope(MATERIALS, {'S1': MATERIALS['S2'], 'S2': MATERIALS['S2']}) is None
+
+
+def test_recovery_can_read_only_exact_in_scope_anchors_from_a_rejected_fact():
+    raw = {'judgments': [], 'pages': [point('external', 'facts', {'S1': '第一段原文', 'S2': '改写过的原文'})]}
+    for allowed in ({'S1', 'S2'}, {'S2'}):
+        result = _clean(raw, ('position',), ('external',), MATERIALS, page_groups=[allowed],
+                        schema=REPLY_SCHEMA, recover=True)
+        assert result['pages'] == [] and not result['pages_complete']
+        assert result['page_recovery'] == ({'external': [[('S1', '第一段原文')]]} if 'S1' in allowed else {})
+
+
+def test_sparse_page_scope_never_expands_a_judgment_batch_past_its_context_bound():
+    from project_watch.studio.shared_public_facts import batches
+
+    sources = {f'S{n}': {'text': '合成证据' * 800} for n in range(1, 33)}
+    eligible = [f'S{n}' for n in range(1, 33, 4)]
+    limits = {'materials': 80, 'chars': 64000}
+    planned = list(batches(sources, limits, page_refs=eligible))
+    assert all(sum(len(s['text']) for s in originals.values()) <= limits['chars']
+               for originals, _, _ in planned)
+    assert [ref for _, _, groups in planned for group in groups for ref in group] == eligible
+    assert [ref for _, judgments, _ in planned for ref in judgments] == list(sources)

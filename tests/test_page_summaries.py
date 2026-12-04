@@ -538,3 +538,118 @@ def test_a_detail_goes_with_a_removed_sentence_only_when_it_cites_its_source(tmp
     outcome = pages.evaluate('trials', value, sources, check)
     assert [r['text'] for r in outcome['selected']['sentences']] == ['另一项研究同样在招募。', '两项研究均处于入组阶段。']
     assert [r['text'] for r in outcome['selected']['details']] == ['第二项登记状态为 RECRUITING。']
+
+
+def test_brief_uses_company_facts_and_publishes_with_its_own_review(host, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from project_watch.studio import page_drafting, shared_public_facts
+    from project_watch.studio.store import digest
+
+    research, context, sources = host
+    execution, pipeline = research.execution, research.pipeline
+    execution.checkpoint(pages.analyze_job.PROTOCOL, {'shared_public_v2': True})
+    text = 'Synthetic study 正在招募受试者。'
+    names = ['brief', 'external', 'policy']
+    config = pipeline.settings_store.load().model
+    monkeypatch.setattr(pipeline, 'model_binding', lambda: pages.model_binding(config))
+    execution.checkpoint_chunked(shared_public_facts.RESULT, {
+        'pages': names, 'sources': digest(sources), 'binding': pipeline.model_binding(),
+        'pages_covered': ['S1'],
+        'page_points': [{'section': 'external', 'field': 'facts', 'text': text, 'refs': ['S1'], 'weight': 'high'},
+                        {'section': 'policy', 'field': 'facts', 'text': 'No policy proof.', 'refs': ['S1'], 'weight': 'low'}],
+    })
+    sent, reviewed = [], []
+
+    def respond(system, encoded, **kwargs):
+        payload = json.loads(encoded)
+        page, = payload['page_contracts']
+        sent.append(page)
+        if page == 'brief':
+            assert payload['candidates'][0]['text'] == text
+        return {'status': 'ready', 'sentences': [
+            {'text': payload['candidates'][0]['text'], 'refs': ['S1']}], 'details': []}
+
+    def response(system, payload):
+        if payload.get('phase') == 'counterevidence':
+            return {'issues': [], 'receipts': []}
+        reviewed.extend(payload['fields'])
+        output = reviewer(system, payload)
+        for check in output['checks']:
+            if check['field'].startswith('policy.'):
+                check.update(status='insufficient', evidence=[])
+        return output
+
+    monkeypatch.setattr(shared_public_facts, 'page_pack', lambda job: job.read_checkpoint(shared_public_facts.RESULT))
+    monkeypatch.setattr(research.execution, 'yield_if_due', lambda: None)
+    monkeypatch.setattr(pages.analyze_job, '_reviewer', lambda *args: response)
+    result = pages.run(pipeline, execution, targets=names, shared_context=context,
+                       shared_llm=SimpleNamespace(json=respond, config=config))
+    assert set(sent) == set(names)
+    assert any(key.startswith('brief.') for key in reviewed)
+    assert result['pages'] == {'brief': 'approved', 'external': 'approved', 'policy': 'rejected'}
+    assert set(pages.read(research.store, research.project_id)) == {'brief', 'external'}
+    assert execution.read_checkpoint(page_drafting.STATE)['pages']['brief'][0]['text'] == text
+
+
+def test_brief_focus_prioritizes_evidenced_company_actions_over_rumors_and_reposts():
+    from project_watch.studio import page_drafting
+
+    sources = {ref: {'date': day} for ref, day in (
+        ('S1', '2026-11-05'), ('S2', '2026-11-06'), ('S3', '2026-11-15'), ('S4', '2026-11-18'))}
+    facts = [
+        {'text': '合成公司于 2026 年 11 月 5 日中标定制研发项目。', 'refs': ['S1'], 'weight': 'high'},
+        {'text': '据市场消息，合成公司于2026年11月6日向交易所递表。', 'refs': ['S2'], 'weight': 'high'},
+        {'text': '合成公司2025年11月15日完成早期融资。', 'refs': ['S3'], 'weight': 'high'},
+        {'text': '同行于2026年11月18日宣布新产品。', 'refs': ['S4'], 'weight': 'high'},
+    ]
+    sources['S1'] = {'date': '2026-11-06', 'context': '合成公司于2026年11月5日中标。'}
+    sources['S5'] = {'date': '', 'context': '相关未标日期的背景'}
+    facts[0]['refs'].append('S5')
+    facts.append({'text': '同行于2026年11月18日中标，合成公司没有签合同。', 'refs': ['S4'], 'weight': 'high'})
+    assert page_drafting.brief_focus(sources, facts, ('合成公司',), '2026-12-04T01:00:00') == [
+        (facts[0], '2026-11-05', ['S1'])]
+    focus = {'aliases': ['合成公司'], 'dates': {'S1': ['2026-11-05']}}
+    assert page_drafting.brief_has_progress([facts[0]], focus)
+    background = {'text': '合成公司成立于2025年，主营互联研发。', 'refs': ['S1']}
+    assert not page_drafting.brief_has_progress([background, facts[0]], focus)
+    assert not page_drafting.brief_has_progress([{**facts[0], 'refs': ['S5']}], focus)
+
+
+def test_reviewed_brief_requires_the_dated_progress_to_survive_all_checks(host, monkeypatch):
+    from project_watch.studio import page_drafting
+    from project_watch.studio.store import digest
+
+    research, context, sources = host
+    execution = research.execution
+    sources['S1']['date'] = '2026-11-05'
+    execution.checkpoint(page_drafting.BRIEF_FOCUS, {'aliases': ['合成公司'], 'dates': {'S1': ['2026-11-05']}})
+    background = {'text': '合成公司从事器件研发。', 'refs': ['S1']}
+    fact = {'text': '合成公司于2026年11月5日中标定制研发项目。', 'refs': ['S1']}
+    impact = {'text': '完成全部交付并确认收入。', 'refs': ['S1']}
+    candidate = {'status': 'ready', 'sentences': [fact, background, impact], 'details': []}
+
+    def reviewed(page, candidates, evidence, reviewer, verdicts):
+        assert page == 'brief'
+        for item in candidates:
+            yield item, {'status': 'approved', 'selected': {'sentences': [background], 'details': []}}
+
+    monkeypatch.setattr(pages, 'grouped_outcomes', reviewed)
+    failed, _ = pages.candidate_review(execution, context, 'brief', candidate, sources, None, '', lambda: None)
+    assert failed['status'] == 'rejected'
+    assert failed['issues'][-1]['code'] == 'brief_missing_recent_lead'
+    assert not pages.publish(execution, context, 'brief', candidate, sources, failed)
+
+    def reviewed_with_fact(page, candidates, evidence, reviewer, verdicts):
+        for item in candidates:
+            yield item, {'status': 'approved', 'candidate_digest': digest(item),
+                         'selected': {'status': 'ready', 'sentences': [fact], 'details': []}}
+
+    # The actual checkpoint is immutable on replay. A distinct draft gets its own review.
+    alternate = {**candidate, 'sentences': [fact, impact]}
+    monkeypatch.setattr(pages, 'grouped_outcomes', reviewed_with_fact)
+    accepted, _ = pages.candidate_review(execution, context, 'brief', alternate, sources, None, '', lambda: None)
+    assert accepted['status'] == 'approved' and accepted['selected']['sentences'] == [fact]
+    assert pages.publish(execution, context, 'brief', alternate, sources, accepted)
+    assert pages.read(research.store, research.project_id)['brief']['text'] == fact['text']

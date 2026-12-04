@@ -3,6 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -11,7 +12,9 @@ from test_studio_agent_results import payload
 
 from project_watch.studio import (
     agent_analysis,
+    agent_foundation,
     agent_results,
+    agent_runs,
     analyze_job,
     material_snapshot,
     page_drafting,
@@ -359,3 +362,129 @@ def test_new_native_section_does_not_hide_unaffected_agent_judgment(tmp_path):
     assert result['analysis']['position']['summary'] == 'New competitor reading'
     assert result['analysis']['industry']['summary'] == 'Existing industry reading'
     assert result['section_versions']['industry']['status'] == 'current'
+
+
+@pytest.mark.parametrize('scenario', [
+    'complete', 'missing', 'rejected', 'unknown', 'unknown_scope', 'unpersisted', 'incomplete', 'disabled',
+    'first_schedule', 'incremental',
+])
+@pytest.mark.parametrize('hybrid', [False, True])
+def test_first_hybrid_round_checks_persisted_excerpts_before_supplement(tmp_path, monkeypatch, scenario, hybrid):
+    app, web, connection, pid, runner = setup(tmp_path, with_foundation=True)
+    store = app.state.studio_store
+    app.state.studio_pipeline.settings_store.save(StudioSettings(model=ModelConfig(
+        base_url='https://analysis.example/v1', model='synthetic-model', api_key='synthetic-offline-key',
+    )))
+    binding = web.get('/api/studio/settings').json()['hybrid_model_target']['binding']
+    path = tmp_path / 'home' / 'agent-connections' / f'{connection}.json'
+    grant = json.loads(path.read_text(encoding='utf-8'))
+    grant = {**grant['projects'][pid], 'instance_id': grant['instance_id']}
+    endpoint = f'/api/studio/projects/{pid}'
+    assert enable(web, pid, connection, run_now=scenario not in ('first_schedule', 'incremental'), analyze_with_model=hybrid,
+                  expected_analysis_binding=binding if hybrid else None).status_code == 200
+    if scenario == 'incremental':
+        prior = runner.enqueue(pid, 'manual')
+        assert runner._claim()['id'] == prior
+        runner._finish(prior, 'done')
+    if scenario in ('first_schedule', 'incremental'):
+        runner.enqueue(pid, 'schedule')
+    calls = []
+    directions = list(agent_foundation.DIRECTIONS)
+
+    class SyntheticCodex:
+        def __init__(self, argv, env, log):
+            self.prompt, self.log = argv[-1], log
+            calls.append(self.prompt)
+            self.stage = len(calls)
+            assert self.stage <= 2
+            Path(argv[argv.index('-o') + 1]).write_text(f'阶段 {self.stage}', encoding='utf-8')
+
+        def emit(self, kind, **fields):
+            self.log.write((json.dumps({'type': kind, **fields}) + '\n').encode())
+
+        def wait(self, deadline):
+            assert deadline > 0
+            first = self.stage == 1
+            if first:
+                assert ('逐项调查以下方向' in self.prompt) == (scenario != 'incremental')
+                plan = (directions if scenario in ('complete', 'first_schedule') else
+                        ['company'] if scenario == 'rejected' else ['company', 'technology'])
+            else:
+                plan = {'rejected': directions, 'incomplete': ['competitor']}.get(scenario, directions[2:])
+                for direction in directions:
+                    assert (f'{direction}（' in self.prompt) == (direction in (
+                        directions if scenario == 'rejected' else directions[2:]))
+                assert '同一轮的定向补查' in self.prompt
+            item = {'id': f'write-{self.stage}', 'type': 'mcp_tool_call', 'tool': 'submit_monitoring_batch'}
+            self.emit('item.started', item=item)
+            version = web.get(endpoint).json()['project']['config_version']
+            body = {'expected_version': version, 'idempotency_key': f'foundation-{self.stage}', 'producer': 'Codex',
+                    'sources': [{'id': f'B{n}', 'kind': 'public', 'title': f'{direction} documents',
+                                 'url': f'https://company.example/{direction}', 'published_at': '2024-01-01',
+                                 'text': f'Synthetic public source for {direction}.',
+                                 'read_scope': 'summary' if first and scenario == 'rejected' else 'partial'}
+                                for n, direction in enumerate(plan)],
+                    'background': [{'direction': direction, 'refs': [f'B{n}']}
+                                   for n, direction in enumerate(plan)]}
+            if scenario == 'complete':
+                extra = {**body['sources'][0], 'id': 'extra', 'text': 'Another distinct excerpt from the same document.'}
+                body['sources'].append(extra)
+                body['background'][0]['refs'].append('extra')
+            receipt = _write(web, pid, grant, body)
+            assert receipt['saved'] == (not first or scenario != 'rejected')
+            if first and scenario == 'unpersisted':
+                receipt = {**receipt, 'operation_id': 'missing-operation'}
+            self.emit('item.completed', item={**item, 'status': 'completed', 'result': {'structured_content': receipt}})
+            if first and scenario == 'unknown_scope':
+                self.emit('item.started', item={**item, 'id': 'scope', 'tool': 'update_monitoring_scope'})
+            if first and scenario == 'unknown':
+                self.emit('item.started', item={**item, 'id': 'unconfirmed'})
+                self.emit('item.completed', item={**item, 'id': 'unconfirmed', 'status': 'completed',
+                          'result': {'structured_content': {'saved': False, 'operation_status': 'unknown'}}})
+            if first and scenario == 'disabled':
+                assert web.put(endpoint + '/agent-auto', json={'enabled': False}).status_code == 200
+            self.emit('turn.completed', usage={'input_tokens': 100 * self.stage, 'output_tokens': 10 * self.stage})
+            return 0
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(agent_runs, 'locate_codex', lambda: (['synthetic-codex'], 'test-version'))
+    monkeypatch.setattr(agent_runs, 'Child', SyntheticCodex)
+    run = runner.step()
+    last = runner.view(pid)['last']
+    assert last['id'] == run['id']
+    assert len(calls) == (2 if scenario in ('missing', 'rejected', 'incomplete') else 1)
+    assert (last['input_tokens'], last['output_tokens']) == ((300, 30) if len(calls) == 2 else (100, 10))
+    if scenario in ('unknown', 'unknown_scope', 'unpersisted'):
+        assert last['status'] == 'unknown'
+        assert store.claim('round') is None
+        return
+    assert last['status'] == 'done'
+    assert last.get('foundation') == {
+        'complete': {'remaining': [], 'supplement': 'not_needed'},
+        'first_schedule': {'remaining': [], 'supplement': 'not_needed'},
+        'missing': {'remaining': [], 'supplement': 'done'},
+        'rejected': {'remaining': [], 'supplement': 'done'},
+        'incomplete': {'remaining': directions[3:], 'supplement': 'done'},
+        'disabled': {'remaining': directions[2:], 'supplement': 'skipped'},
+        'incremental': None,
+    }[scenario]
+    with closing(store._connect()) as db:
+        assert db.execute('SELECT COUNT(*) FROM studio_items WHERE project_id=?', (pid,)).fetchone()[0] == 0
+        expected = {'complete': 7, 'incomplete': 3, 'disabled': 2, 'incremental': 2}.get(scenario, 6)
+        assert db.execute('SELECT COUNT(*) FROM studio_evidence_heads WHERE project_id=?',
+                          (pid,)).fetchone()[0] == expected
+    claim = store.claim('round')
+    if scenario == 'disabled' or not hybrid:
+        if not hybrid:
+            assert claim is None
+        return
+    assert claim
+    assert store.claim('round') is None
+    plan = JobExecution(store, claim).read_checkpoint(agent_analysis.INPUT)
+    if scenario in ('complete', 'first_schedule', 'missing', 'rejected'):
+        assert set(plan['pages']) == {'brief', 'overview', 'external', 'technology', 'competition', 'chain', 'industry',
+                                      'policy'}
+        assert set(plan['sections']) == {'position', 'technology', 'chain', 'industry'}
+        assert len(plan['evidence']) == expected

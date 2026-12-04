@@ -23,6 +23,7 @@ PAGES = {
     'paper': ('technology',),
     'patent': ('technology',),
     'trial': ('technology',),
+    'technology': ('brief', 'overview', 'technology'),
 }
 
 
@@ -86,6 +87,22 @@ def dispatch_allowed(db, job):
     return True
 
 
+def _save_excerpt(store, db, project_id, source_key, extraction_version, source, website):
+    body = source['text']
+    return store.evidence.save(EvidenceInput(
+        project_id=project_id, source_key=source_key, extraction_version=extraction_version,
+        source_type='public_page', visibility='public', read_scope='partial',
+        source_metadata={key: source[key] for key in ('title', 'url', 'published_at')},
+        **provenance(source['url'], body, company_website=website or ''),
+        parts=[EvidencePart(locator_kind='stored_text', locator='Agent public excerpt', text=body)],
+    ), db=db)
+
+
+def register_background(store, db, project_id, direction, source, website):
+    source_key = 'agent-background:' + digest([direction, source['url'], source['text']])
+    return _save_excerpt(store, db, project_id, source_key, 'agent-public-background-v1', source, website)['id']
+
+
 def register_excerpt(store, db, project_id, item_id, source, website):
     """Agent-reported excerpts retain partial provenance. The existing verifier checks claims against them."""
     body = source['text']
@@ -96,13 +113,7 @@ def register_excerpt(store, db, project_id, item_id, source, website):
             store.evidence.dependencies.withdraw(project_id, prior[0], 'Agent source no longer has an original excerpt',
                                                  actor='agent-result', db=db)
         return None
-    record = store.evidence.save(EvidenceInput(
-        project_id=project_id, source_key='item:' + item_id, extraction_version='agent-public-excerpt-v1',
-        source_type='public_page', visibility='public', read_scope='partial',
-        source_metadata={key: source[key] for key in ('title', 'url', 'published_at')},
-        **provenance(source['url'], body, company_website=website or ''),
-        parts=[EvidencePart(locator_kind='stored_text', locator='Agent public excerpt', text=body)],
-    ), db=db)
+    record = _save_excerpt(store, db, project_id, 'item:' + item_id, 'agent-public-excerpt-v1', source, website)
     db.execute("INSERT INTO studio_item_evidence VALUES (?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
                "evidence_version_id=excluded.evidence_version_id,basis=excluded.basis,read_status=excluded.read_status,"
                "updated_at=excluded.updated_at",
@@ -128,22 +139,10 @@ def schedule(store, db, run_id, receipts, binding):
         return None
     pid = run['project_id']
     from project_watch.studio import material_snapshot
+    from project_watch.studio.agent_results import confirmed_public_batches
 
     evidence, categories = set(), set()
-    for receipt in receipts:
-        op = db.execute('SELECT receipt,created_at FROM studio_operations WHERE operation_id=? AND project_id=?',
-                        (receipt.get('operation_id'), pid)).fetchone()
-        if not op or op['created_at'] < run['started_at']:
-            continue
-        batch = json.loads(op['receipt']).get('batch_id')
-        if not batch or batch != receipt.get('batch_id'):
-            continue
-        row = db.execute('SELECT value FROM studio_state WHERE key=?', (f'agent_result_batch:{pid}:{batch}',)).fetchone()
-        if not row:
-            continue
-        result = json.loads(row[0])
-        if result['visibility'] != 'public':
-            continue
+    for result in confirmed_public_batches(db, pid, receipts, run['started_at']):
         for eid, category in result.get('model_evidence', ()):
             head = db.execute('SELECT 1 FROM studio_evidence_heads WHERE project_id=? AND evidence_version_id=?',
                               (pid, eid)).fetchone()

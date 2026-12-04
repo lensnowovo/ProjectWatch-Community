@@ -4,6 +4,12 @@ export interface CodexStatus { available: boolean; logged_in: boolean; version: 
 export const AGENT_NAMES = { codex: "Codex", workbuddy: "WorkBuddy" } as const;
 export type AgentClient = keyof typeof AGENT_NAMES;
 export interface AnalysisTarget { name: string; host: string; binding: string }
+export const FOUNDATION_LABELS = { company: "公司概况", technology: "产品与技术", competitor: "主要竞品",
+  chain: "上下游", industry: "行业", policy: "政策" } as const;
+export interface FoundationCoverage {
+  remaining: (keyof typeof FOUNDATION_LABELS)[];
+  supplement: "not_needed" | "skipped" | "running" | "done" | "failed" | "unknown" | "cancelled";
+}
 export interface AgentRun {
   id: string; trigger: "created" | "manual" | "schedule"; status: "queued" | "running" | "done" | "failed" | "unknown" | "cancelled";
   created_at: string; started_at: string | null; finished_at: string | null; summary: string; error: string;
@@ -11,6 +17,7 @@ export interface AgentRun {
   delivery?: { state: "complete" | "partial" | "unverified"; news: number; pages: string[]; judgments: string[];
     relations: number; brief: boolean; research_notes: string[] } | null;
   analysis?: { status: string; outcome: "complete" | "partial" | null; pages: string[]; judgments: string[] } | null;
+  foundation?: FoundationCoverage;
   trace?: { web_searches: number; rejected_writes: number; cached_input_tokens: number | null } | null;
 }
 export interface AgentAuto {
@@ -437,6 +444,7 @@ export interface TaskBoard {
 }
 export interface Job {
   summary_subject?: string|null;
+  summary_pages?: Partial<Record<string, 'pending' | 'published' | 'unchanged' | 'no_material' | 'incomplete' | 'unverified' | 'failed'>>;
   runtime?: JobRuntime;
   dismissed?: boolean;
   id: string;
@@ -1092,7 +1100,7 @@ export interface RoundStage {
   result: null | {
     status: 'complete' | 'partial' | 'failed' | 'waiting_for_model' | string;
     outcomes?: Record<string, number>; patent_documents?: string[]; bodies_read?: number;
-    coverage?: AnalysisCoverage;
+    coverage?: AnalysisCoverage; foundation?: FoundationCoverage;
     published?: string[]; items_reviewed?: number; follow_through?: Record<string, string>; new_events?: number;
   };
 }

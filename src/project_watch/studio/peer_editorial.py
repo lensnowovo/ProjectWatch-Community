@@ -411,4 +411,3 @@ def run(pipeline, execution, llm, context, binding, *, version):
     if published['pages'] and published['published']:
         published['status'] = 'complete'
     return published
-

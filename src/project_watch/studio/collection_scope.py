@@ -38,7 +38,8 @@ def build_collection_plan(*, round_id, project, binding, public_plan, watches,
     name = str(project.get('legal_name') or project.get('name') or '').strip()
     if not name:
         raise ValueError('confirmed company name required')
-    decisions = source_decisions or {}
+    decisions = {source: {**decision, 'capability': decision.get('selection', decision.get('capability'))}
+                 for source, decision in (source_decisions or {}).items() if decision.get('selection') != 'enabled'}
     due_ids = set(due_watch_ids)
     candidates = []
     scoped_sources = {r['adapter'] for r in source_queries}
@@ -52,7 +53,8 @@ def build_collection_plan(*, round_id, project, binding, public_plan, watches,
         if decision:
             if decision.get('capability') not in ('not_applicable', 'disabled'):
                 raise ValueError('invalid applicability decision')
-            if not decision.get('reason') or not decision.get('evidence_ids'):
+            human = decision.get('basis') == 'human_confirmation' and decision.get('id')
+            if not decision.get('reason') or not (decision.get('evidence_ids') or human):
                 raise ValueError('applicability decision requires recorded basis')
         if source in scoped_sources and target is None:
             # Model-discovered terms extend the confirmed-company baseline;

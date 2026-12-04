@@ -16,7 +16,9 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 class AgentClientError(ValueError):
-    pass
+    def __init__(self, message, *, http_status=None):
+        super().__init__(message)
+        self.http_status = http_status
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -67,7 +69,8 @@ class AgentClient:
             raise AgentClientError("Studio instance unavailable; no request was retried") from exc
         if code >= 300:
             # Status only: do not echo an arbitrary remote body/secret into logs.
-            raise AgentClientError(f"Studio returned HTTP {code}; read current state or check project grant")
+            raise AgentClientError(f"Studio returned HTTP {code}; read current state or check project grant",
+                                   http_status=code)
         try:
             result = json.loads(raw)
         except (ValueError, UnicodeError) as exc:
@@ -214,6 +217,11 @@ class AgentClient:
                           for w in scope['items'] if w.get('visibility') == 'public' and w.get('status') != 'retired'],
                 'latest_event_at': news[0]['event_at'] if news else None, 'recent_news': news}
 
+    def review_coverage(self, operation_ids: list[str]) -> dict:
+        query = urlencode([('review_coverage', 'true'), *(('operation_id', value) for value in operation_ids)])
+        result = self._request('GET', self._project_path + '/results/context?' + query)
+        return result['coverage']
+
     def result_history(self) -> dict:
         return self._request('GET', self._project_path + '/results')
 
@@ -356,6 +364,38 @@ def build_studio_mcp_server(client: AgentClient):
         except AgentClientError as exc:
             raise ToolError(str(exc)) from exc
 
+    from threading import Lock
+
+    coverage_state = {}
+    coverage_lock = Lock()
+
+    def review_state():
+        pid = client.selected if isinstance(client, InstanceAgentClient) else client.project_id
+        return coverage_state.setdefault(pid, {'active': 0, 'unknown': False, 'receipts': set(), 'supplement': False})
+
+    def invoke_write(function, *args):
+        with coverage_lock:
+            state = review_state()
+            state['active'] += 1
+        try:
+            result = function(*args)
+            with coverage_lock:
+                if result.get('operation_status') == 'unknown':
+                    state['unknown'] = True
+                elif result.get('saved') is True and result.get('operation_id'):
+                    state['receipts'].add(result['operation_id'])
+            return result
+        except AgentClientError as exc:
+            if exc.http_status in (400, 401, 403, 404, 409, 413, 422):
+                return {'saved': False, 'operation_status': 'rejected', 'http_status': exc.http_status,
+                        'message': str(exc)}
+            with coverage_lock:
+                state['unknown'] = True
+            raise ToolError(str(exc)) from exc
+        finally:
+            with coverage_lock:
+                state['active'] -= 1
+
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def studio_runtime() -> dict[str, object]:
         """Read this instance's implemented capabilities. No network search."""
@@ -401,7 +441,7 @@ def build_studio_mcp_server(client: AgentClient):
         Only public items are created. Do not put private BP content in a public scope item.
         No search, provider call or job is started; receipt is a saved change, not completed research.
         """
-        return invoke(client.update_scope, change.model_dump(mode='json'))
+        return invoke_write(client.update_scope, change.model_dump(mode='json'))
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def search_project(query: str = "") -> dict[str, object]:
@@ -533,12 +573,33 @@ def build_studio_mcp_server(client: AgentClient):
         Internal sources need allow_internal and an existing document locator.
         Never submit vendor records as public news. Human notes remain untouched.
         """
-        return invoke(client.submit_results, results.model_dump(mode='json'))
+        return invoke_write(client.submit_results, results.model_dump(mode='json'))
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def monitoring_round_context() -> dict[str, object]:
         """Read config and scope versions, active queries and recent event identities in one compact call."""
         return invoke(client.round_context)
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    def review_monitoring_coverage(operation_ids: list[str]) -> dict[str, object]:
+        """Check saved public background for the first monitoring round in this session.
+
+        Pass operation_id values from confirmed writes in this round. If a write result is unknown, stop
+        instead of omitting it. If coverage is partial and supplement_allowed, search just the missing
+        directions once in this session, save new excerpts, then check coverage again. Report any gaps.
+        This tool does not send any provider request and is not used on routine incremental updates.
+        """
+        with coverage_lock:
+            state = review_state()
+            if state['active'] or state['unknown'] or not set(operation_ids) <= state['receipts']:
+                return {'status': 'unknown', 'missing': [], 'supplement_allowed': False}
+        result = invoke(client.review_coverage, operation_ids)
+        with coverage_lock:
+            result['supplement_allowed'] = bool(result['supplement_allowed'] and not
+                                                 (state['active'] or state['unknown'] or state['supplement']))
+            if result['supplement_allowed']:
+                state['supplement'] = True
+        return result
 
     @server.tool()
     def submit_monitoring_batch(results: dict[str, object]) -> dict[str, object]:
@@ -552,10 +613,14 @@ def build_studio_mcp_server(client: AgentClient):
         brief={headline:"结论",summary:{text:"结论和意义",refs:["S1"]}}; process goes in research_notes (string).
         pages={external:{sentences:[{text:"进展与意义",refs:["S1"]}],details:[]}}.
         relations=[{target:"对象名",role:"customer",basis:{text:"带出处的关系依据",refs:["S1"]}}].
+        background=[{direction:"technology",refs:["S1"]}] saves original public excerpts as background, without creating news.
+        Directions: company, technology, competitor, chain, industry, policy. Use partial/full excerpts, never search summaries.
+        In an interactive Agent's first round, call review_monitoring_coverage after these independently saved batches.
+        Background from older, attributed sources should remain separate from news.
         deep uses the same positions and cited-claim contract as submit_monitoring_results. Keep a known receipt;
         submit only rejected entries with a new stable batch key after a confirmed partial save. Never repeat unknown writes.
         """
-        return invoke(client.submit_batch, results)
+        return invoke_write(client.submit_batch, results)
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def monitoring_result_history() -> dict[str, object]:

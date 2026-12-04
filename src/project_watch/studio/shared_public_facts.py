@@ -1,6 +1,7 @@
 """Read the same first-round public originals once for both editorial products."""
 
 import json
+from collections import defaultdict, deque
 from contextlib import closing
 
 from project_watch.studio.store import digest
@@ -35,13 +36,15 @@ def historical_hold(execution, batch):
             (execution.job['project_id'], execution.job['id'], 'collect:' + batch, 'redo:' + batch, PLAN)).fetchone())
 
 
-def _clean(value, sections, pages, batch, *, judgment_refs=None, page_groups=None, schema=1):
+def _clean(value, sections, pages, batch, *, judgment_refs=None, page_groups=None, schema=1, recover=False):
     from project_watch.studio import page_drafting, section_drafting
 
     if not isinstance(value, dict) or not any(isinstance(value.get(key), list) for key in ('judgments', 'pages')):
         raise section_drafting._shape_error('shared public facts must be an object')
 
-    def grounded(rows, groups):
+    recovery = defaultdict(lambda: defaultdict(set))
+
+    def grounded(rows, groups, *, keep_anchors=False):
         if not isinstance(rows, list):
             return [], False
         valid = []
@@ -59,9 +62,13 @@ def _clean(value, sections, pages, batch, *, judgment_refs=None, page_groups=Non
                 if not isinstance(refs, list) or not isinstance(proof, list):
                     continue
                 proofs = ((entry.get('ref'), entry.get('quote')) for entry in proof if isinstance(entry, dict))
-            backed = {ref for ref, quote in proofs if isinstance(ref, str) and ref in batch
+            backed = {ref: quote for ref, quote in proofs if isinstance(ref, str) and ref in batch
                       and isinstance(quote, str) and quote.strip() and quote in batch[ref]['text']}
             if not refs or not all(isinstance(ref, str) and ref in backed for ref in refs):
+                page = row.get('section')
+                if keep_anchors and page in pages and row.get('field') == page_drafting.FIELD:
+                    for index, group in enumerate(groups):
+                        recovery[page][index].update((ref, quote) for ref, quote in backed.items() if ref in group)
                 continue
             cited = set(refs)
             # The downstream point contract carries up to four references.
@@ -73,24 +80,56 @@ def _clean(value, sections, pages, batch, *, judgment_refs=None, page_groups=Non
     judgment_refs = set(batch) if judgment_refs is None else set(judgment_refs)
     grouped = [set(batch)] if page_groups is None else [set(group) for group in page_groups]
     judgments, j_complete = grounded(value.get('judgments'), [judgment_refs])
-    page_facts, p_complete = grounded(value.get('pages'), grouped)
+    page_facts, p_complete = grounded(value.get('pages'), grouped, keep_anchors=recover)
     checked_judgments = section_drafting._clean(judgments, sections, judgment_refs)
     checked_pages = section_drafting._clean(page_facts, pages, set(batch),
                                            {page: (page_drafting.FIELD,) for page in pages})
     return {'judgments': checked_judgments, 'pages': checked_pages,
             'judgments_complete': j_complete and len(judgments) == len(checked_judgments),
-            'pages_complete': p_complete and len(page_facts) == len(checked_pages)}
+            'pages_complete': p_complete and len(page_facts) == len(checked_pages),
+            **({'page_recovery': {p: [sorted(anchors) for anchors in groups.values() if anchors]
+                                  for p, groups in recovery.items() if any(groups.values())}} if recover else {})}
 
 
-def batches(sources, judgment_limits):
+FACT_GUIDANCE = (
+    '\n每条事实只写一个主体的一件事。两家公司各自的融资、合作、获批或评测，必须分别输出，不能互作引文。'
+    '引用须逐字保留原文引号和标点。材料只有公司近况或单项进展时也请提取；整体研判可以据此综合。'
+)
+
+
+def page_scope(sources, page_sources):
+    # Map each page fragment to its identical occurrence in the judgment input.
+    by_source = defaultdict(deque)
+    for ref, source in sources.items():
+        by_source[digest(source)].append(ref)
+    scope = {}
+    for ref, source in page_sources.items():
+        matches = by_source.get(digest(source))
+        if not matches:
+            return None
+        scope[ref] = matches.popleft()
+    return scope
+
+
+def batches(sources, judgment_limits, *, page_refs=None):
     """Preserve both original draft batch scopes, including boundary fragments."""
     from project_watch.studio.analyze_job import source_batches
 
     judgments = list(source_batches(sources, judgment_limits))
     outlines = [[] for _ in judgments]
-    for page in source_batches(sources):
+    independent = []
+    page_sources = sources if page_refs is None else {ref: sources[ref] for ref in page_refs}
+    for page in source_batches(page_sources):
         owner = max(range(len(judgments)), key=lambda n: len(judgments[n].keys() & page.keys()))
+        if page_refs is not None:
+            combined = judgments[owner].keys() | page.keys() | {r for g in outlines[owner] for r in g}
+            if (len(combined) > judgment_limits['materials'] or
+                    sum(len(sources[r]['text']) for r in combined) > judgment_limits['chars']):
+                independent.append(page)
+                continue
         outlines[owner].append(list(page))
+    for page in independent:
+        yield page, [], [list(page)]
     for judgment, groups in zip(judgments, outlines, strict=True):
         page_refs = {ref for group in groups for ref in group}
         originals = {ref: sources[ref] for ref in sorted(set(judgment) | page_refs, key=lambda ref: int(ref[1:]))}
@@ -130,9 +169,22 @@ def prepare(pipeline, execution, llm, context, *, targets=None):
         pages, sections = targets
     selected = analyze_job.frozen_selection(execution, pid, context)
     sources = section_analysis.numbered(selected)
-    page_sources = (sources if targets is not None else
-                    section_analysis.numbered(page_summaries.select_context(execution.store, pid, context, pages)))
-    if not sources or sources != page_sources:
+    protocol = execution.read_checkpoint(analyze_job.PROTOCOL) or {}
+    scoped = ('page_sources' in plan) if plan is not None else bool(protocol.get('shared_public_v2'))
+    page_selection = None
+    if targets is not None:
+        page_sources = sources
+    else:
+        page_selection = (plan or {}).get('page_selection')
+        if page_selection is None:
+            page_selected = page_summaries.select_context(execution.store, pid, context, pages)
+            if scoped:
+                page_selection = analyze_job._references(page_selected)
+        else:
+            page_selected = analyze_job.materialize(context, page_selection)
+        page_sources = section_analysis.numbered(page_selected)
+    page_mapping = page_scope(sources, page_sources) if scoped and page_sources else None
+    if not sources or (page_mapping is None if scoped else sources != page_sources):
         if plan is not None:
             raise ValueError('shared public source selection changed during recovery')
         return
@@ -141,11 +193,18 @@ def prepare(pipeline, execution, llm, context, *, targets=None):
     company = {k: company.get(k) for k in ((*keys, 'description') if targets is None else keys)}
     current = {'sources': digest(sources), 'binding': binding, 'snapshot': context['id'],
                'judgments': list(sections), 'pages': list(pages), 'company': company}
+    if scoped:
+        current['page_sources'] = digest(page_sources)
+        if page_selection is not None:
+            current['page_selection'] = page_selection
     schema = REPLY_SCHEMA if plan is None else plan.get('reply_schema', 1)
     if schema != 1:
         current['reply_schema'] = schema
     if plan is None:
-        execution.checkpoint(PLAN, current)
+        if page_selection is not None:
+            execution.checkpoint_chunked(PLAN, current)
+        else:
+            execution.checkpoint(PLAN, current)
     elif current != plan:
         raise ValueError('shared public facts inputs changed during recovery')
     # The paired page job is recorded now. Its claim waits for this pack or a
@@ -159,6 +218,8 @@ def prepare(pipeline, execution, llm, context, *, targets=None):
         if pipeline.model_binding() != binding:
             raise ValueError('shared public facts model changed')
         material_snapshot.read(execution.store, pid, context['id'])
+        if page_selection is not None:
+            page_summaries.verify_page_selection(execution.store, pid, page_sources, pages)
 
     prompt = EXTRACT_SYSTEM + section_drafting._rules(pipeline.insight_generator.SYSTEM) if schema == REPLY_SCHEMA else (
               section_drafting.EXTRACT_SYSTEM + section_drafting._rules(pipeline.insight_generator.SYSTEM)
@@ -168,11 +229,13 @@ def prepare(pipeline, execution, llm, context, *, targets=None):
                 '每个 refs 对应一项 {"ref":"S1","quote":"逐字引自该来源的短句"}。'
                 'judgments 只读 judgment_refs 内的编号。pages 分别读 page_groups 中的各组，一条事实的引用来自同组。'
                 '同一原文可支持两种用途。只有同一口径才可对照，每条独立保留来源。')
-    if (execution.read_checkpoint(analyze_job.PROTOCOL) or {}).get('dated_claims'):
+    if scoped:
+        prompt += FACT_GUIDANCE
+    if protocol.get('dated_claims'):
         prompt += judgment_review.DATED_GUIDANCE
     limits = execution.read_checkpoint(analyze_job.DRAFT_BATCH) or analyze_job.LEGACY_BATCH
     requests = []
-    for index, scope in enumerate(batches(sources, limits)):
+    for index, scope in enumerate(batches(sources, limits, page_refs=(page_mapping or {}).values() if scoped else None)):
         batch, judgment_refs, page_groups = scope
         # The numbered public fragments contain the same string in text and context.
         # Send its original once. Review still receives the entire original source set.
@@ -187,19 +250,59 @@ def prepare(pipeline, execution, llm, context, *, targets=None):
 
     def accept(value, scope):
         batch, judgments, groups = scope
-        return _clean(value, sections, pages, batch, judgment_refs=set(judgments), page_groups=groups, schema=schema)
+        return _clean(value, sections, pages, batch, judgment_refs=set(judgments), page_groups=groups, schema=schema,
+                      recover=scoped)
 
     results = section_drafting._send(execution, llm, requests,
                                     accept, before_wave=guard)
     guard()
     completed = [(request[3], results[request[0]]) for request in requests if isinstance(results[request[0]], dict)]
+    local_refs = {canonical: local for local, canonical in (page_mapping or {}).items()}
+    pages_covered = [ref for (_, _, groups), result in completed if result['pages_complete']
+                     for group in groups for ref in group]
+    page_points = [point for _, result in completed for point in result['pages']]
+    if scoped:
+        existing_pages = {point['section'] for point in page_points}
+        repairs = []
+        for request in requests:
+            batch, _, _ = request[3]
+            result = results[request[0]]
+            if not isinstance(result, dict):
+                continue  # No follow-up on an unknown, failed or unread response.
+            for page, groups in result['page_recovery'].items():
+                if page in existing_pages:
+                    continue
+                for anchors in groups:
+                    mapped = {f'S{i}': (ref, quote) for i, (ref, quote) in enumerate(anchors, 1)}
+                    originals = {local: {**{k: v for k, v in batch[ref].items() if k != 'context'}, 'text': quote}
+                                 for local, (ref, quote) in mapped.items()}
+                    payload = dict(company=company, materials=originals, judgment_refs=[],
+                                   page_groups=[list(mapped)], fields={},
+                                   page_contracts={page: page_summaries.PUBLIC_CONTRACTS[page]})
+                    encoded = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+                    retry_prompt = prompt + ('\n仅整理这个缺项页面。每条事实须从本次提供的逐字材料独立成立；'
+                                             '没有足够原文就返回空 pages，judgments 一律为空数组。')
+                    key = 'shared-page-recover:' + digest([request[0], retry_prompt, encoded, binding])[:32]
+                    repairs.append((key, retry_prompt, encoded, (page, originals, mapped), 8192))
+
+        def accept_page(value, scope):
+            page, originals, mapped = scope
+            points = _clean(value, (), (page,), originals, judgment_refs=set(), schema=schema)['pages']
+            return [{**point, 'refs': list(dict.fromkeys(mapped[ref][0] for ref in point['refs']))}
+                    for point in points]
+
+        if repairs:
+            repaired = section_drafting._send(execution, llm, repairs, accept_page, before_wave=guard)
+            guard()
+            page_points.extend(point for value in repaired.values() if isinstance(value, list) for point in value)
+        pages_covered = [local_refs[ref] for ref in pages_covered]
+        page_points = [{**point, 'refs': [local_refs[ref] for ref in point['refs']]} for point in page_points]
     execution.checkpoint_chunked(RESULT, {**current,
         'judgments_covered': [ref for (_, judgments, _), result in completed
                               if result['judgments_complete'] for ref in judgments],
-        'pages_covered': [ref for (_, _, groups), result in completed if result['pages_complete']
-                          for group in groups for ref in group],
+        'pages_covered': pages_covered,
         'judgment_points': [point for _, result in completed for point in result['judgments']],
-        'page_points': [point for _, result in completed for point in result['pages']]})
+        'page_points': page_points})
 
 
 def page_pack(execution):
@@ -228,7 +331,10 @@ def page_pack(execution):
 
 def read(execution, sources, targets, kind, *, binding=None):
     saved = page_pack(execution) if kind == 'pages' else execution.read_checkpoint(RESULT)
-    if saved and (saved[kind] != list(targets) or saved['sources'] != digest(sources)
+    if not saved:
+        return None
+    fingerprint = saved.get('page_sources', saved['sources']) if kind == 'pages' else saved['sources']
+    if (saved[kind] != list(targets) or fingerprint != digest(sources)
                   or (kind == 'pages' and binding != saved['binding'])):
         raise ValueError('shared public facts do not match the receiving analysis input')
     return saved

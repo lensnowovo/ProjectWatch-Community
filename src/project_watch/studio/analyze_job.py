@@ -338,6 +338,7 @@ AFFECTS = {
     'paper': ('technology',),
     'patent': ('technology', 'position'),
     'trial': ('technology', 'position', 'operations'),
+    'technology': ('technology',),
 }
 
 
@@ -769,7 +770,7 @@ def freeze_review_protocol(execution, batch, *, fresh):
     if execution.read_checkpoint(REVIEW_PROTOCOL) is not None:
         return
     from project_watch.studio.execution import JobExecution
-    version = 8 if fresh else 1
+    version = 9 if fresh else 1  # 9: an unsupported technology route is dropped, not blocking
     with closing(execution.store._connect()) as db:
         if db.execute('SELECT 1 FROM studio_job_calls WHERE job_id=? LIMIT 1', (execution.job['id'],)).fetchone():
             version = 1
@@ -903,7 +904,9 @@ def run(pipeline, execution):
                                   "WHERE j.project_id=? AND j.kind='analyze' AND j.input_version IN (?,?) LIMIT 1",
                                   (pid, 'collect:' + batch, 'redo:' + batch)).fetchone() if batch else None
         execution.checkpoint(PROTOCOL, {'version': 2, 'progressive_events': progressive and not previous,
-                                        'dated_claims': not previous})
+                                        'dated_claims': not previous,
+                                        **({'shared_public_v2': True, 'brief_progress': 2, 'fact_fallback': True}
+                                           if not previous else {})})
     freeze_review_protocol(execution, batch, fresh=fresh)
     from project_watch.studio.review_source_traversal import freeze_scope
     freeze_scope(execution)

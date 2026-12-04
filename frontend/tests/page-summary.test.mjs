@@ -40,3 +40,14 @@ test('newer publication replaces older reviewed copy, not the reverse',()=>{
   d.editorial_summaries.papers={...older,date:'2026-11-07'};
   assert.equal(selectSummary(d,'papers').text,older.text);
 });
+
+test('hybrid outcome explains the relevant page and preserves published prose',()=>{
+  const published={text:'公司完成一项验证。',refs:[],date:'2026-12-04'};
+  const d={...detail,page_summaries:{external:published},jobs:[{
+    id:'hybrid',kind:'analyze',status:'done',summary_pages:{brief:'unverified',external:'published',policy:'no_material'},
+  }]};
+  assert.match(summaryStatus(d,'brief'),/复核/);
+  assert.match(summaryStatus(d,'policy'),/材料/);
+  assert.doesNotMatch(summaryStatus(d,'industry'),/复核/);
+  assert.equal(selectSummary(d,'external'),published);
+});
