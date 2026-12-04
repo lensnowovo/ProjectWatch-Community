@@ -53,3 +53,27 @@ def test_a_detail_that_is_only_partly_supported_is_not_used():
     outcome = page_summaries.reviewed_fields('overview', draft(), sources(), answer, {'issues': []},
                                              fact_fallback=True)
     assert outcome['status'] == 'rejected'
+
+
+def test_the_opening_keeps_its_length_limit():
+    from project_watch.studio.page_drafting import SENTENCE_CHARS
+    long_text = '合成公司' + '披露长篇参数' * (SENTENCE_CHARS // 6)
+    answer = response()
+    body = draft()
+    body['details'][0]['text'] = long_text
+    answer['checks'][2]['evidence'][0]['quote'] = long_text
+    src = sources()
+    src['S2'] = {'context': long_text, 'title': long_text}
+    outcome = page_summaries.reviewed_fields('overview', body, src, answer, {'issues': []}, fact_fallback=True)
+    opening = outcome['selected']['sentences']
+    assert outcome['status'] == 'approved' and long_text not in [s['text'] for s in opening]
+    assert sum(len(s['text']) for s in opening) <= SENTENCE_CHARS
+
+
+def test_a_standalone_detail_can_open_the_page_and_is_not_repeated():
+    answer = response()
+    answer['checks'][2]['standalone'] = True
+    outcome = page_summaries.reviewed_fields('overview', draft(), sources(), answer, {'issues': []},
+                                             fact_fallback=True)
+    texts = [s['text'] for s in outcome['selected']['sentences']] + [d['text'] for d in outcome['selected']['details']]
+    assert outcome['status'] == 'approved' and texts.count(DETAILS[0][0]) == 1

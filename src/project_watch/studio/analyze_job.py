@@ -905,7 +905,8 @@ def run(pipeline, execution):
                                   (pid, 'collect:' + batch, 'redo:' + batch)).fetchone() if batch else None
         execution.checkpoint(PROTOCOL, {'version': 2, 'progressive_events': progressive and not previous,
                                         'dated_claims': not previous,
-                                        **({'shared_public_v2': True, 'brief_progress': 2} if not previous else {})})
+                                        **({'shared_public_v2': True, 'brief_progress': 2, 'fact_fallback': True}
+                                           if not previous else {})})
     freeze_review_protocol(execution, batch, fresh=fresh)
     from project_watch.studio.review_source_traversal import freeze_scope
     freeze_scope(execution)

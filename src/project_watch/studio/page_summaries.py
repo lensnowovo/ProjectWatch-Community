@@ -172,9 +172,23 @@ def _fact_fallback(selected, issues, orphans):
     """
     if selected['sentences'] or not orphans:
         return False
-    promoted = {field for field, _ in orphans}
-    selected['sentences'] = [verified for _, verified in orphans[:2]]
-    selected['details'] = [verified for _, verified in orphans[2:]] + selected['details']
+    from project_watch.studio.page_drafting import SENTENCE_CHARS
+
+    # The opening keeps its length limit: publishing rejects a longer one, and details may be long.
+    lead, size = [], 0
+    for field, verified in orphans:
+        if len(lead) < 2 and size + len(verified['text']) <= SENTENCE_CHARS:
+            lead.append((field, verified))
+            size += len(verified['text'])
+    if not lead:
+        return False
+    promoted = {field for field, _ in lead}
+    chosen = [verified for _, verified in lead]
+    selected['sentences'] = chosen
+    # Details already selected (standalone ones) stay where they are unless promoted.
+    held = [verified for field, verified in orphans
+            if field not in promoted and not any(verified is d for d in selected['details'])]
+    selected['details'] = held + [d for d in selected['details'] if not any(d is c for c in chosen)]
     issues[:] = [i for i in issues if not (i.get('code') == 'missing_context' and i.get('field') in promoted)]
     return True
 
@@ -225,6 +239,9 @@ def reviewed_fields(page, value, sources, response, counter, *, competition_edit
                 orphans.append((field, dict(text=row['text'], refs=refs)))
             continue
         verified = dict(text=row['text'], refs=refs)
+        if (fact_fallback and not editorial and group == 'details' and check.get('inference') == 'direct'
+                and not removed.intersection(row['refs'])):
+            orphans.append((field, verified))  # a standalone detail can open the page too
         if editorial and group == 'sentences':
             if opening:
                 if fact_first and check.get('impact_first') is not True:
@@ -790,7 +807,9 @@ def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=No
                                                      **({'brief_progress': brief_progress} if brief_progress else {}),
                                                      # From 2026-12-04: verified details open a page whose
                                                      # opening sentences all failed review.
-                                                     'fact_fallback': True})
+                                                     **({'fact_fallback': True} if (
+                                                         analysis_protocol.get('fact_fallback') if shared_llm is not None
+                                                         else fresh) else {})})
     from project_watch.studio.review_source_traversal import freeze_scope
     freeze_scope(execution)
     protocol = execution.read_checkpoint(EXECUTION_PROTOCOL)
