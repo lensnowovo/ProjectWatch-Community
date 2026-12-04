@@ -1,18 +1,21 @@
 import { motion } from "motion/react";
 import { useState, type ReactNode } from "react";
 import { useSearchParams } from 'react-router-dom';
-import { api, type InsightPoint, type InsightView, type ProjectDetail, type RaceView, type TrackCell, type TrackView } from "./api";
+import { api, type InsightPoint, type InsightView, type Item, type ProjectDetail, type RaceView, type TrackCell, type TrackView } from "./api";
 import { Skeleton } from "./frame";
-import { AnnotatedSummary, Confidence, Points, Scale, StatusLine, TechMap, verdictTone, type ScaleKey } from "./judgment";
+import { AnnotatedSummary, Confidence, Points, Refs, Scale, StatusLine, TechMap, scopedPeerLabel, verdictTone, type ScaleKey } from "./judgment";
 import { EASE } from "./motion";
 import { useAsync } from "./ui";
 import { ChartHint } from "./chartHint";
 import { SignalListDrawer } from "./signalList";
 import { raceRevision, useRace } from './raceData';
-import { jobWorkState, WORK_LABEL } from "./workState";
+import { jobWorkState, monitoringRevision, WORK_LABEL } from "./workState";
 import { WorkIndicator } from "./Operational";
 import { PageSummary, selectSummary, type SummarySubject } from './pageSummary';
 import { TrackSignalRows } from './TrackSignalRows';
+import { NewsStats } from "./landscape";
+import { scopeRelations } from "./ScopeReading";
+import { newsDate } from "./newsFacts";
 
 /**
  * 当前判断 organised by question (8945 分析): a strip of equal tiles, one per question; the chosen one shows a chart
@@ -34,8 +37,8 @@ const QUESTIONS: Question[] = [
     proTitle: "驱动", conTitle: "阻力", goto: "industry", more: "行业环境" },
 ];
 
-interface Judged { verdict: string; summary: string; confidence?: "high" | "medium" | "low"; change_if: string[]; pros: InsightPoint[]; cons: InsightPoint[];
-  state?: string; reasons?: string[]; annotations?: { span: string; code: string; original?: string }[] }
+interface Judged { verdict: string; summary: string; route?: string; confidence?: "high" | "medium" | "low"; change_if: string[]; pros: InsightPoint[]; cons: InsightPoint[];
+  state?: string; reasons?: string[]; summaryRefs?: InsightPoint["refs"]; annotations?: { span: string; code: string; original?: string }[] }
 
 function judged(view: InsightView | null, q: Question): Judged | null {
   const part = view?.record?.analysis?.[q.key] as Record<string, unknown> | undefined;
@@ -43,16 +46,59 @@ function judged(view: InsightView | null, q: Question): Judged | null {
   const list = (k: string) => (part[k] as InsightPoint[] | undefined) ?? [];
   return {
     verdict: String(q.key === "technology" ? part.maturity : part.verdict), summary: String(part.summary),
+    route: typeof part.route === "string" ? part.route : undefined,
     confidence: part.confidence as Judged["confidence"], change_if: (part.change_if as string[] | undefined) ?? [],
     pros: q.key === "technology" ? [...list("academic"), ...list("industry")] : list(q.pro), cons: q.con.flatMap(list),
     state: part.state as string | undefined, reasons: part.reason_codes as string[] | undefined,
-    annotations: part.annotations as Judged["annotations"],
+    annotations: part.annotations as Judged["annotations"], summaryRefs: part.summary_refs as Judged["summaryRefs"],
   };
 }
 
+const companyProgressMessages = {
+  loading: { label: "读取中", text: "正在读取近 60 天的公司动态。" },
+  unavailable: { label: "暂未读取", text: "暂时无法核对近 60 天的公司动态。" },
+  incomplete: { label: "尚待确认", text: "已读取的动态还不足以判断公司近期的重要变化。" },
+  empty: { label: "未见重要变化", text: "近 60 天已收录的公司动态中，暂无重大或值得关注的变化。" },
+};
+
+/** A published observation can stand on its own while the formal scale is still open. */
+function partialJudgmentLabel(key: Key, value: Judged | null, versionState?: string): string | undefined {
+  if (value?.verdict !== "unclear" || !value.summary.trim() || value.state === "absent" || value.state === "stale"
+    || versionState === "withdrawn" || versionState === "stale" || !value.pros.some(point => point.refs?.length)) return;
+  if (key === "position") return "阶段进展";
+  if (key === "technology" && value.route?.trim()) return "路线已明确";
+}
+type CompanyProgress = { label: string; text: string; date?: string };
+
+/** The dated feed is newest first. Prefer an assessed major company event to a newer notable one. */
+export function selectCompanyProgress(events: Item[], projectId: string, state: "loading" | "unavailable" | "ready", complete: boolean,
+  summary?: ReturnType<typeof selectSummary>): CompanyProgress {
+  if (state !== "ready") return companyProgressMessages[state];
+  const ownEvents = events.filter(event => event.project_id === projectId && event.category === "company"
+    && event.status !== "dismissed" && event.published_at);
+  const ranked = ownEvents.filter(event => event.importance_status !== "pending" && event.title.trim());
+  const event = ranked.find(event => event.importance === "major") ?? ranked.find(event => event.importance === "notable");
+  if (event) {
+    const date = event.published_at?.slice(0, 10);
+    const hasEventRef = summary?.refs.some(ref => ref.kind === "public" && (
+      (ref.url && (ref.url === event.url || event.sources?.some(source => source.url === ref.url)))
+      || (ref.source_id && event.sources?.some(source => source.id === ref.source_id))));
+    const lead = summary && !summary.historical && hasEventRef && date && (summary.date ?? "").slice(0, 10) >= date
+      ? summary.text.trim().match(/^[^。！？]+[。！？]?/)?.[0] : undefined;
+    return {
+      label: event.importance === "major" ? "有重要变化" : "有新动态",
+      text: lead || "已收录近期动态，影响与下一步待梳理。",
+      date,
+    };
+  }
+  return !complete || ownEvents.some(event => event.importance_status === "pending")
+    ? companyProgressMessages.incomplete : companyProgressMessages.empty;
+}
+
 /** `changes`: the period's most important company events, read under the 公司进展 narrative they support. */
-export function QuestionAnalysis({ detail, view, error, onStart, goto, changes }: {
-  detail: ProjectDetail; view: InsightView | null; error: unknown; onStart?: () => void; goto: (tab: Tab) => void; changes?: ReactNode;
+export function QuestionAnalysis({ detail, view, error, onStart, goto, changes, companyProgress }: {
+  detail: ProjectDetail; view: InsightView | null; error: unknown; onStart?: () => void; goto: (tab: Tab) => void;
+  changes?: ReactNode; companyProgress?: CompanyProgress;
 }) {
   const analysis = view?.record?.analysis;
   const [params, setParams] = useSearchParams();
@@ -83,33 +129,57 @@ export function QuestionAnalysis({ detail, view, error, onStart, goto, changes }
   };
   const labelsFor = (x: Question) => view?.labels?.[x.scale === "maturity" ? "maturity" : (x.key as "position")] ?? {};
   const canGenerate = view?.generation_available === true;
-  if (view?.generation_available === false && !analysis && !QUESTIONS.some(x => selectSummary(detail, summarySubject[x.key]))) return <section className="qa" aria-label="判断记录">
+  const judgmentQuestions = QUESTIONS.filter(x => x.key !== "operations");
+  const roundStates = view?.record?.origin?.kind === "agent" ? undefined : view?.section_states;
+  const published = judgmentQuestions.filter(x => roundStates?.[x.key] === 'published'
+    && !['withdrawn', 'stale', 'retained'].includes(view?.record?.section_versions?.[x.key]?.status ?? ''));
+  const hasConclusion = (x: Question) => {
+    const value = judged(view, x);
+    const limited = x.key === "position" && scopedPeerLabel(value?.reasons, value?.cons.length);
+    return !!value?.summary.trim() && (limited || (value.verdict !== 'unclear' && !!labelsFor(x)[value.verdict]))
+      && !['absent', 'stale', 'undetermined'].includes(value.state ?? '');
+  };
+  const concluded = published.filter(hasConclusion).length;
+  const undetermined = published.length - concluded;
+  const unresolvedCurrent = (question: typeof QUESTIONS[number]) => published.includes(question) && !hasConclusion(question);
+  const selectedVerdict = j && q && !unresolvedCurrent(q) ? j.verdict : "unclear";
+  const scopeLabel = q?.key === "position" ? scopedPeerLabel(j?.reasons, j?.cons.length) : undefined;
+  const partialLabel = q ? partialJudgmentLabel(q.key, j, view?.record?.section_versions?.[q.key]?.status) : undefined;
+  if (view?.generation_available === false && !analysis && !companyProgress && !QUESTIONS.some(x => selectSummary(detail, summarySubject[x.key]))) return <section className="qa" aria-label="判断记录">
     <p className="muted small">暂无判断记录。可由外部 Agent 写入，或启用分析扩展。</p>
-    {changes && <div className="qa-company-changes"><h3>近 60 天重要变化</h3>{changes}</div>}
+    {changes && <details className="qa-company-changes"><summary className="link small">近 60 天重要变化与依据</summary>{changes}</details>}
   </section>;
   return (
     <section className="qa" aria-label="按问题看判断">
       {(running || analysisState === "failed" || analysisState === "needs_confirmation") && <div className="op-local" role="status">
         <WorkIndicator state={analysisState} label={`综合判断 · ${analysisJob?.runtime?.label || WORK_LABEL[analysisState] || "状态待同步"}`} />
-        {analysis && <span className="muted small">当前显示上次结果</span>}
       </div>}
-      {view?.section_states && Object.keys(view.section_states).length > 0 && <p className="muted small" role="status">
-        本轮已发布 {Object.entries(view.section_states).filter(([key,state]) => key !== 'operations' && state === 'published').length}/4 项判断
+      {roundStates && Object.keys(roundStates).length > 1 && <p className="muted small" role="status">
+        本轮形成 {concluded}/{judgmentQuestions.length} 项判断{undetermined > 0 && ` · ${undetermined} 项已整理、未定`}
       </p>}
       <div className="rj-tiles qa-tiles" role="tablist" aria-label="选择问题">
         {QUESTIONS.map((x, i) => {
-          const v = x.key === "operations" ? null : judged(view, x);
+          const company = x.key === "operations";
+          const v = company ? null : judged(view, x);
           const tileCopy = selectSummary(detail, summarySubject[x.key]);
+          const unresolved = unresolvedCurrent(x);
+          const limited = x.key === "position" ? scopedPeerLabel(v?.reasons, v?.cons.length) : undefined;
+          const partial = partialJudgmentLabel(x.key, v, view?.record?.section_versions?.[x.key]?.status);
+          const context = company || !!(limited || partial);
+          const verdict = limited ?? partial ?? (unresolved ? "未定" : v ? labelsFor(x)[v.verdict] ?? v.verdict : "—");
+          const progress: CompanyProgress = companyProgress ?? companyProgressMessages.incomplete;
           return <button key={x.key} role="tab" aria-selected={active === x.key}
-            className={`rj-tile${active === x.key ? " on" : ""}${v || (x.key === "operations" && tileCopy) ? "" : " empty"}`} onClick={() => setParams(previous => {
+            className={`rj-tile${active === x.key ? " on" : ""}${v || (company && progress.date) ? "" : " empty"}`} onClick={() => setParams(previous => {
               const next = new URLSearchParams(previous); next.set('question', x.key); next.delete('evidence'); return next;
             }, { replace: true, preventScrollReset: true })}>
             <span className="rj-tile-head"><span className="rj-tile-label"><span className="qa-no">0{i + 1}</span>{x.label}</span>
-              {x.key !== "operations" && <span className={`rj-verdict ${v ? verdictTone(x.scale, v.verdict) : ""}`}>{v ? labelsFor(x)[v.verdict] ?? v.verdict : "—"}</span>}</span>
-            <span className="rj-tile-summary">{v ? v.summary : tileCopy?.text || (x.key === "operations" ? "公司进展摘要整理后显示" : error ? "判断暂时无法读取" : !canGenerate ? "暂无判断记录" : view?.evidence_gaps?.[x.key] || (stateText[view?.section_states?.[x.key] ?? ''] ?? (analysis ? "本轮未发布本栏判断" : "还没有 AI 交叉分析")))}</span>
-            <span className="rj-tile-foot">{v ? `支持 ${v.pros.length} · 相反 ${v.cons.length}` : ""}
-              {v && view?.section_states?.[x.key] && !['published','retained'].includes(view.section_states[x.key]) && <small>{stateText[view.section_states[x.key]]} · 显示上次判断</small>}
-              {x.key !== "operations" && view?.record?.section_versions?.[x.key] && <small> · {view.record.section_versions[x.key].generated_at?.slice(0, 10)}
+              <span className={`rj-verdict ${context ? "context" : v && !unresolved ? verdictTone(x.scale, v.verdict) : ""}`}
+                title={company ? "公司动态" : context ? "阶段观察" : undefined}>{company ? progress.label : verdict}</span></span>
+            <span className="rj-tile-summary">{company ? progress.text : v?.summary || tileCopy?.text || (error ? "判断暂时无法读取" : !canGenerate ? "暂无判断记录" : view?.evidence_gaps?.[x.key] || (stateText[roundStates?.[x.key] ?? ''] ?? (analysis ? "本轮未发布本栏判断" : "还没有 AI 交叉分析")))}</span>
+            <span className="rj-tile-foot">{v && (limited || partial ? "依据 " + (v.pros.length + v.cons.length) : `支持 ${v.pros.length} · 相反 ${v.cons.length}`)}
+              {company && progress.date && <span>动态日期 · <time dateTime={progress.date}>{progress.date}</time></span>}
+              {v && roundStates?.[x.key] && !['published','retained'].includes(roundStates[x.key]) && <small> · {stateText[roundStates[x.key]]} · 显示上次判断</small>}
+              {!company && view?.record?.section_versions?.[x.key] && <small> · {view.record.section_versions[x.key].generated_at?.slice(0, 10)}
                 {view.record.section_versions[x.key].status !== 'current' ? ' · 待更新' : ''}</small>}
             </span>
             <i className="rj-tile-glow" aria-hidden="true" />
@@ -120,29 +190,38 @@ export function QuestionAnalysis({ detail, view, error, onStart, goto, changes }
         <button className="link small" onClick={onStart}>开始 AI 交叉分析 →</button></p>}
       {q?.key === "operations" && <motion.section key="company-progress" role="tabpanel" aria-label="公司进展" className="qa-panel qa-company-progress" initial={{opacity:0,y:6}} animate={{opacity:1,y:0}} transition={{duration:.28,ease:EASE}}>
         <PageSummary detail={detail} subject="external" />
-        {changes && <div className="qa-company-changes"><h3>近 60 天重要变化</h3>{changes}</div>}
+        <CompanyActivity detail={detail} />
+        {changes && <details className="qa-company-changes"><summary className="link small">近 60 天重要变化与依据</summary>{changes}</details>}
         <div className="qa-actions"><button className="link small" onClick={() => goto("external")}>查看公司动态 →</button></div>
       </motion.section>}
       {q && q.key !== "operations" && !j && <section role="tabpanel" className="qa-panel" aria-label={q.label}>
+        {q.key === "chain" && <div className="qa-visual"><Chain detail={detail} /></div>}
+        {q.key === "industry" && detail.capabilities?.insight_projections === true && <div className="qa-visual">
+          <Track projectId={detail.project.id} revision={detail.project.last_external_at ?? ""} />
+        </div>}
         {selectSummary(detail, summarySubject[q.key])
           ? <><PageSummary key={q.key} detail={detail} subject={summarySubject[q.key]}/><p className="muted small">已整理信息，综合判断尚未形成。</p></>
-          : <p role="status" className="muted">{error ? '判断暂时无法读取，请稍后刷新。' : stateText[view?.section_states?.[q.key] ?? ''] || (running ? '正在分析本栏材料，完成后自动显示。' : '本栏尚未形成判断。')}</p>}
+          : <p role="status" className="muted">{error ? '判断暂时无法读取，请稍后刷新。' : stateText[roundStates?.[q.key] ?? ''] || (running ? '正在分析本栏材料，完成后自动显示。' : '本栏尚未形成判断。')}</p>}
         {q.goto && <button className="link small" onClick={()=>goto(q.goto!)}>查看{q.more} →</button>}
       </section>}
       {q && q.key !== "operations" && j && <motion.div key={q.key} role="tabpanel" className={`qa-panel qa-panel-${q.key}`} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}
         transition={{ duration: .28, ease: EASE }}>
-        <div className="qa-main">
-          <div className="qa-visual"><QuestionVisual q={q.key} detail={detail} view={view!} /></div>
+        <div className={scopeLabel && !partialLabel ? "qa-main qa-main-scoped" : "qa-main"}>
+          {partialLabel ? <div className="qa-visual"><StageJudgmentDetail question={q.key} judgment={j} detail={detail} view={view!} /></div>
+            : !scopeLabel && <div className="qa-visual"><QuestionVisual q={q.key} detail={detail} view={view!} /></div>}
           <aside className="qa-card" aria-label="结论">
-            <span className="qa-ask">{q.ask}</span>
-            <strong className={`qa-verdict ${verdictTone(q.scale, j.verdict)}`}>{labelsFor(q)[j.verdict] ?? j.verdict}</strong>
-            <Scale scale={q.scale} value={j.verdict} labels={labelsFor(q)} state={j.state} />
+            <span className="qa-ask">{partialLabel ? (q.key === "technology" ? "公司在推进哪条技术路线？" : "公司和同行推进到了哪一步？")
+              : scopeLabel ? "已证实的竞争进展" : q.ask}</span>
+            <strong className={`qa-verdict ${scopeLabel || partialLabel ? "context" : verdictTone(q.scale, selectedVerdict)}`}
+              title={scopeLabel || partialLabel ? "阶段观察" : undefined}>{scopeLabel ?? partialLabel ?? (unresolvedCurrent(q) ? "未定" : labelsFor(q)[selectedVerdict] ?? selectedVerdict)}</strong>
+            {!scopeLabel && !partialLabel && <Scale scale={q.scale} value={selectedVerdict} labels={labelsFor(q)} state={j.state} />}
             <AnnotatedSummary text={j.summary} notes={j.annotations} className="qa-summary" />
+            {scopeLabel && j.summaryRefs?.length ? <Refs refs={j.summaryRefs} /> : null}
             <StatusLine state={j.state} reasons={j.reasons} />
             <dl className="qa-facts">
-              <div><dt>把握</dt><dd><Confidence value={j.confidence} /></dd></div>
-              <div><dt>依据</dt><dd>支持 {j.pros.length} · 相反 {j.cons.length}</dd></div>
-              {j.change_if[0] && <div><dt>会改变判断</dt><dd>{j.change_if[0]}</dd></div>}
+              {!scopeLabel && <div><dt>把握</dt><dd><Confidence value={j.confidence} /></dd></div>}
+              <div><dt>依据</dt><dd>{scopeLabel ? "进展 " + j.pros.length + " · 同口径对照 " + j.cons.length : partialLabel ? `${j.pros.length + j.cons.length} 条` : `支持 ${j.pros.length} · 相反 ${j.cons.length}`}</dd></div>
+              {!partialLabel && j.change_if[0] && <div><dt>会改变判断</dt><dd>{j.change_if[0]}</dd></div>}
             </dl>
             <div className="qa-actions">
               <button className="link small" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "收起依据" : "查看全部依据 ↓"}</button>
@@ -151,13 +230,77 @@ export function QuestionAnalysis({ detail, view, error, onStart, goto, changes }
           </aside>
         </div>
         {all && <motion.div className="jd-cols qa-evidence" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: .2 }}>
-          <Points title={q.proTitle} points={j.pros} tone="plus" empty="没有带出处的依据。" />
-          <Points title={q.conTitle} points={j.cons} tone="minus" empty="没有带出处的相反依据。" />
-          {j.change_if.length > 1 && <div className="jd-points"><h4>什么信息会改变判断</h4><ul>{j.change_if.map((t, i) => <li key={i}>{t}</li>)}</ul></div>}
+          <Points title={scopeLabel ? "已证实的进展" : partialLabel ? "进展依据" : q.proTitle} points={j.pros}
+            tone={scopeLabel || partialLabel ? undefined : "plus"} empty={scopeLabel || partialLabel ? "" : "没有带出处的依据。"} />
+          <Points title={scopeLabel ? "同口径对照" : partialLabel && q.key === "position" ? "同行与对照" : q.conTitle} points={j.cons}
+            tone={scopeLabel || partialLabel ? undefined : "minus"} empty={scopeLabel || partialLabel ? "" : "没有带出处的相反依据。"} />
+          {(partialLabel ? j.change_if.length > 0 : j.change_if.length > 1) && <div className="jd-points"><h4>{partialLabel ? "后续关注" : "什么信息会改变判断"}</h4><ul>{j.change_if.map((t, i) => <li key={i}>{t}</li>)}</ul></div>}
         </motion.div>}
       </motion.div>}
     </section>
   );
+}
+
+function CompanyActivity({ detail }: { detail: ProjectDetail }) {
+  const projectId = detail.project.id;
+  const { data, loading, error, reload } = useAsync(async () => {
+    const end = new Date();
+    const start = new Date(end.getFullYear(), end.getMonth() - 11, 1).getTime();
+    const items = new Map<string, Item>();
+    const limit = 200;
+    for (let offset = 0; ; offset += limit) {
+      const page = await api.feed({ project_id: projectId, category: "company", days: 366, limit, offset });
+      page.forEach(item => {
+        const stamp = newsDate(item);
+        if (stamp != null && stamp >= start && stamp <= end.getTime()) items.set(item.id, item);
+      });
+      if (page.length < limit) return [...items.values()];
+    }
+  }, [projectId, monitoringRevision(detail)]);
+  if (error && !data) return <button className="link small" onClick={reload}>重新读取公司动态</button>;
+  if (loading && !data) return <Skeleton lines={2} />;
+  const items = (data ?? []).filter(item => item.project_id === projectId && item.category === "company");
+  return items.length > 0 ? <NewsStats items={items} counts={{ company: items.length }} />
+    : <Visual title="动态节奏"><p className="muted small">近 12 个月暂无日期明确的公司动态。</p></Visual>;
+}
+
+function StageJudgmentDetail({ question, judgment, detail, view }: { question: Key; judgment: Judged; detail: ProjectDetail; view: InsightView }) {
+  if (question === "position") return detail.capabilities?.insight_projections === true
+    ? <PeerStages projectId={detail.project.id} revision={raceRevision(detail)} view={view} progress={judgment} />
+    : <CompetitionChronology judgment={judgment} />;
+  const citedProgress = judgment.pros.filter(point => point.refs?.length);
+  const additional = citedProgress.filter(point => point.text.trim() !== judgment.summary.trim());
+  const consensus = view.record?.analysis.technology?.consensus;
+  const consensusLabel = consensus && consensus !== "unclear" ? view.labels.consensus[consensus] : undefined;
+  return <Visual title="技术路线与进展">
+    <div className="qa-tech-side">
+      <strong className="qa-tech-route">{judgment.route}</strong>
+      {consensus && consensusLabel && <div aria-label="行业共识刻度">
+        <span className="muted small">行业共识 · {consensusLabel}</span>
+        <Scale scale="consensus" value={consensus} labels={view.labels.consensus} />
+      </div>}
+      <Points title="技术与验证线索" points={(additional.length ? additional : citedProgress).slice(0, 2)} />
+    </div>
+  </Visual>;
+}
+
+function CompetitionChronology({ judgment, status }: { judgment: Judged; status?: ReactNode }) {
+  const scoped = judgment.reasons?.includes("peer_evidence_scope");
+  const rows = [[scoped ? "本公司" : "进展依据", judgment.pros], [scoped ? "同口径对照" : "对照与限制", judgment.cons]] as const;
+  const points = rows.flatMap(([label, entries]) => entries.filter(point => point.refs?.length).slice(0, 2)
+    .map(point => ({ label, point, date: point.refs.map(ref => ref.date?.slice(0, 10) ?? "")
+      .filter(day => {
+        const stamp = newsDate({ published_at: day });
+        return stamp != null && stamp <= Date.now();
+      }).sort().pop() ?? "" })));
+  points.sort((a, b) => b.date.localeCompare(a.date));
+  return <Visual title="竞争进展" note="按来源日期排列">
+    {status}
+    <ol className="pm-timeline" aria-label="竞争进展时间线">{points.map(({ label, point, date }, index) => <li key={index}>
+      <i aria-hidden="true" />{date ? <time dateTime={date}>{date}</time> : <span className="muted small">日期未标注</span>}
+      <div><strong>{label}</strong><p>{point.text} <Refs refs={point.refs} /></p></div>
+    </li>)}</ol>
+  </Visual>;
 }
 
 function QuestionVisual({ q, detail, view }: { q: Key; detail: ProjectDetail; view: InsightView }) {
@@ -185,13 +328,14 @@ function Visual({ title, note, children, reading }: { title: string; note?: Reac
 // ------------------------------------------------------------------ 竞争位置
 
 /** Each peer on the shared stage scale with its latest funding; the company's own row is marked. Attributed stages only. */
-function PeerStages({ projectId, revision, view }: { projectId: string; revision: string; view: InsightView }) {
+function PeerStages({ projectId, revision, view, progress }: { projectId: string; revision: string; view: InsightView; progress?: Judged }) {
   const { data, loading, error, reload } = useRace(projectId, revision);
   const rows = (data?.rows ?? []).filter((r) => r.is_self || r.stage).slice(0, 7);
   const status = <div className="qa-read-status" role="status">
     {loading ? '正在读取同行记录…' : error ? <>{data ? '读取失败，保留上次记录。' : '同行记录读取失败。'} <button className="link small" onClick={() => void reload()}>重新读取</button></> : null}
   </div>;
-  if (!data || !data.steps.length || rows.length < 2) return <CompetitionFallback data={data} view={view} status={status} />;
+  if (!data || !data.steps.length || rows.length < 2) return progress ? <CompetitionChronology judgment={progress} status={status} />
+    : <CompetitionFallback data={data} view={view} status={status} />;
   const steps = data.steps;
   const self = rows.find((r) => r.is_self);
   const lead = rows.filter((r) => !r.is_self && r.stage).sort((a, b) => (b.stage!.index - a.stage!.index))[0];
@@ -224,6 +368,12 @@ function PeerStages({ projectId, revision, view }: { projectId: string; revision
 
 export function CompetitionFallback({ data, view, status }: { data: RaceView | null; view: InsightView; status?: ReactNode }) {
   const position = view.record?.analysis.position;
+  const limited = scopedPeerLabel(position?.reason_codes, position?.against?.length);
+  if (limited && position) return <Visual title="竞争证据">
+    {status}
+    <Points title="已证实的进展" points={position.for} />
+    <Points title="同口径对照" points={position.against} />
+  </Visual>;
   const points = [...(position?.against ?? []), ...(position?.for ?? [])].slice(0, 2);
   const names = (data?.rows ?? []).filter(r => !r.is_self).map(r => r.name);
   return <Visual title="竞争对照" note="已整理的依据">
@@ -262,24 +412,37 @@ const ROLE_SIDE: Record<string, "up" | "partner" | "down" | "capital"> = { suppl
 
 /** Upstream and partners → the company → customers, with capital beneath; names come from relationships in the materials. */
 function Chain({ detail }: { detail: ProjectDetail }) {
+  const projectId = detail.project.id;
+  const { data: plan, loading, error } = useAsync(() => api.monitoringPlan(projectId), [projectId, monitoringRevision(detail)]);
   const rel = (detail.observations?.items ?? []).filter((r) => r.kind === "business_relation" && ROLE_SIDE[r.role ?? ""]);
-  const names = (side: string) => [...new Set(rel.filter((r) => ROLE_SIDE[r.role ?? ""] === side).map((r) => r.peer_name || r.name || ""))].filter(Boolean);
+  const watched = plan ? scopeRelations(plan, projectId, "chain").filter(item => !item.parent_id && ["0", "1"].includes(item.hop ?? "0")) : [];
+  const names = (side: string) => {
+    const observed = rel.filter(r => ROLE_SIDE[r.role ?? ""] === side).map(r => r.peer_name || r.name || "");
+    const followed = watched.filter(item => ROLE_SIDE[item.relation_type ?? ""] === side).flatMap(item => {
+      const name = item.relation_target || item.label;
+      return name && !observed.includes(name) ? [`${name} · 关注`] : [];
+    });
+    return [...new Set([...observed, ...followed])].filter(Boolean);
+  };
   const up = names("up"), partner = names("partner"), down = names("down"), capital = names("capital");
-  if (!rel.length) return <Visual title="上下游与合作"><p className="muted small">资料中还没有确认的客户、供应或合作关系。</p></Visual>;
+  if (!up.length && !partner.length && !down.length && !capital.length) {
+    if (loading) return <Skeleton lines={3} />;
+    return <Visual title="上下游与合作"><p className="muted small">{error ? "暂时无法读取关联对象。" : "暂未收录客户、供应或合作对象。"}</p></Visual>;
+  }
   const col = (title: string, list: string[], cls = "") => <div className={`qa-chain-col ${cls}`}><span className="qa-chain-h">{title}<b>{list.length}</b></span>
     {list.length ? list.slice(0, 5).map((n) => <span key={n} className="qa-chain-node" title={n}>{n}</span>) : <span className="muted small">资料中未见</span>}
     {list.length > 5 && <span className="muted small">另 {list.length - 5} 家</span>}</div>;
   const reading = [
-    down.length ? `资料中出现 ${down.length} 个客户关系。` : "资料中还没有确认的客户：商业化关系尚未形成或未披露。",
-    partner.length || up.length ? `上游与合作方 ${up.length + partner.length} 家，是当前推进的主要依托。` : "",
+    down.length ? `客户端有 ${down.length} 个已收录对象。` : "",
+    partner.length || up.length ? `上游与合作端有 ${up.length + partner.length} 个已收录对象。` : "",
     capital.length ? `资本方 ${capital.length} 家。` : "",
   ].filter(Boolean);
-  return <Visual title="上下游与合作" note="来自资料中的商业关系" reading={reading}>
+  return <Visual title="上下游与合作" note="已保存关系与关注对象" reading={reading}>
     <div className="qa-chain2">
       <div className="qa-chain-stack">{col("上游供应", up)}{col("合作方", partner)}</div>
-      <span className="qa-chain-arrow" aria-hidden="true">→</span>
+      <span className="qa-chain-arrow" aria-hidden="true">{rel.some(r => ["up", "partner"].includes(ROLE_SIDE[r.role ?? ""])) ? "→" : ""}</span>
       <div className="qa-chain-core"><b>{detail.project.short_name || detail.project.name}</b><small>本公司</small></div>
-      <span className="qa-chain-arrow" aria-hidden="true">→</span>
+      <span className="qa-chain-arrow" aria-hidden="true">{rel.some(r => ROLE_SIDE[r.role ?? ""] === "down") ? "→" : ""}</span>
       {col("客户", down, "down")}
     </div>
     {capital.length > 0 && <div className="qa-chain-capital"><span className="qa-chain-h">资本方<b>{capital.length}</b></span>
@@ -297,6 +460,6 @@ function Track({ projectId, revision }: { projectId: string; revision: string })
   if (!data?.cells.length) return <Visual title="赛道信号"><p className="muted small">赛道资料不足；见行业环境页签。</p></Visual>;
   return <>
     <SignalListDrawer projectId={projectId} cell={open} open={!!open} onClose={() => setOpen(null)} />
-    <TrackSignalRows data={data} onOpen={setOpen} />
+    <TrackSignalRows data={data} onOpen={setOpen} showImpact />
   </>;
 }

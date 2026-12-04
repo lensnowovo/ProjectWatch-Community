@@ -1,7 +1,7 @@
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { useEffect, useState, type ReactNode } from "react";
 import { NavLink, Navigate, Route, Routes, useLocation, useParams, useSearchParams } from "react-router-dom";
-import { api, type Project } from "./api";
+import { api, type Project, type SettingsView } from "./api";
 import { CommandPalette, EASE, ThemeToggle, ToastProvider } from "./motion";
 import DigestPage from "./pages/Digest";
 import FeedPage from "./pages/Feed";
@@ -12,7 +12,8 @@ import TasksPage from "./pages/Tasks";
 import ProjectsPage from "./pages/Projects";
 import SettingsPage from "./pages/Settings";
 import SetupPage from "./pages/Setup";
-import AgentsPage from "./pages/Agents";
+import AgentsPage, { AddAgentProjectPage } from "./pages/Agents";
+import ProjectEntryBackdrop from "./pages/ProjectEntryBackdrop";
 import { SourceDrawerProvider } from "./ui";
 import SettingsGear from "./SettingsGear";
 import DesktopExit from "./DesktopExit";
@@ -37,8 +38,8 @@ export default function App() {
   const location = useLocation();
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [projectError, setProjectError] = useState<string | null>(null);
-  const [modelReady, setModelReady] = useState<boolean | null>(null);
-  const [agentMode, setAgentMode] = useState(false);
+  const [settings, setSettings] = useState<SettingsView | null>(null);
+  const [settingsFailed, setSettingsFailed] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const refreshProjects = () => api.projects().then((list) => {
     setProjects(list);
@@ -51,15 +52,26 @@ export default function App() {
   useVisiblePoll(refreshProjects, busyJobs ? 4000 : 30000);
 
   useEffect(() => {
+    let current = true;
     refreshProjects();
-    api.settings().then((s) => { setModelReady(s.model.ready); setAgentMode(s.preferred_mode === "agent"); }).catch(() => undefined);
+    api.settings().then(s => { if (current) setSettings(s); })
+      .catch(() => { if (current) setSettingsFailed(true); });
     setMenuOpen(false);
     // Stored-state reads only: no models/search. Keep alert dots current while
     // background monitoring runs; hidden tabs do not poll.
+    return () => { current = false; };
   }, [location.pathname, location.search]);
 
   const section = location.pathname.split("/")[1] || "home";
   const routeKey = section === "projects" ? location.pathname : section;
+  const emptyHome = section === "home" && !projectList.length;
+  const preferredMode = settings?.preferred_mode ?? "api";
+  const modelReady = settings?.model.ready ?? (settingsFailed ? false : null);
+  const agentMode = preferredMode !== "api";
+  const requestedMode = new URLSearchParams(location.search).get("mode");
+  const requiresSettings = requestedMode !== "agent";
+  const projectMode = requestedMode === "api" || requestedMode === "agent" || requestedMode === "hybrid"
+    ? requestedMode : preferredMode;
   const currentAgentProject = projectList.some(p => p.execution_mode === "agent" && location.pathname.startsWith(`/projects/${p.id}`));
 
   return (
@@ -78,7 +90,7 @@ export default function App() {
                   <div className="brand-sub">项目监控</div>
                 </div>
               </NavLink>
-              <NavLink to={agentMode ? "/agents" : "/new"} className="btn sidebar-add">
+              <NavLink to="/new" className="btn sidebar-add">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
                   <path d="M12 5v14M5 12h14" />
                 </svg>
@@ -119,7 +131,7 @@ export default function App() {
                 <NavLink to="/" className="topbar-title" aria-label="项目监控首页">ProjectWatch</NavLink>
               </header>
               <AnimatePresence>
-                {modelReady === false && !agentMode && !currentAgentProject && !["/settings", "/setup", "/agents"].includes(location.pathname) && (
+                {modelReady === false && !agentMode && !currentAgentProject && !emptyHome && !["/settings", "/setup", "/agents"].includes(location.pathname) && (
                   <motion.div className="banner" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
                     exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.3, ease: EASE }}>
                     <div className="banner-inner">
@@ -129,20 +141,29 @@ export default function App() {
                   </motion.div>
                 )}
               </AnimatePresence>
-              <main className="content">
+              <main className={location.pathname === "/new" ? "content project-entry-content" : "content"}>
+                {location.pathname === "/new" && <ProjectEntryBackdrop />}
                 {/* Company changes remove the old workspace immediately, not after an exit animation. */}
                 <AnimatePresence key={section === "projects" ? routeKey : "sections"} mode="wait" initial={false}>
                   <Routes location={location} key={routeKey}>
-                    <Route path="/" element={<HomePage projects={projects} modelReady={modelReady || agentMode} agentMode={agentMode} error={projectError} onRetry={refreshProjects} />} />
+                    <Route path="/" element={<HomePage projects={projects} modelReady={agentMode ? true : modelReady} agentMode={agentMode} error={projectError} onRetry={refreshProjects} />} />
                     <Route path="/feed" element={<FeedPage projects={projectList} />} />
                     <Route path="/projects" element={<ProjectsPage onChanged={refreshProjects} />} />
                     <Route path="/projects/:id" element={<ProjectPage onChanged={refreshProjects} />} />
                     <Route path="/projects/:id/deep" element={<DeepRedirect />} />
-                    <Route path="/new" element={agentMode ? <Navigate to="/agents" replace /> : <NewProjectPage />} />
+                    <Route path="/new" element={requiresSettings && !settings
+                      ? settingsFailed ? <div className="actions"><span role="alert">暂时无法读取运行模式。</span>
+                          <button className="btn" onClick={() => window.location.reload()}>重新加载设置</button></div>
+                        : <p role="status">正在读取配置…</p>
+                      : projectMode === "api" ? <NewProjectPage settings={settings} onCreated={refreshProjects} />
+                        : <AddAgentProjectPage key={projectMode} modelReady={!!modelReady}
+                            hybrid={projectMode === "hybrid"} analysisTarget={settings?.hybrid_model_target ?? null}
+                            hybridCollector={settings?.hybrid_collector ?? null}
+                            onCreated={refreshProjects} />} />
                     <Route path="/digest" element={<DigestPage />} />
                     <Route path="/tasks" element={<TasksPage projects={projectList} />} />
-                    <Route path="/settings" element={<SettingsPage onSaved={(ready) => setModelReady(ready)} />} />
-                    <Route path="/setup" element={<SetupPage onSaved={setModelReady} />} />
+                    <Route path="/settings" element={<SettingsPage onSaved={setSettings} />} />
+                    <Route path="/setup" element={<SetupPage onSaved={setSettings} />} />
                     <Route path="/agents" element={<AgentsPage />} />
                     <Route path="*" element={<Navigate to="/" replace />} />
                   </Routes>

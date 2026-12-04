@@ -256,7 +256,9 @@ test("外部信息 is navigated by its count strip: one cell per page, research 
   assert.match(research, /if \(!primaryPatent\(item\)\) return null/); // citation numbers cannot drive charts
   assert.match(research, /其他专利与注册线索/); // no name match is not proof of another patent owner
   const news = readFileSync(new URL("../src/landscape.tsx", import.meta.url), "utf8");
-  assert.match(news, /<NewsStats items=\{own\}/);  // 公司进展 leads with how much actually moved, not a financing table
+  assert.match(news, /newsSummary\(allOwn\)/);
+  assert.match(news, /<NewsStats items=\{allOwn\}/);  // List filters do not change the company overview.
+  assert.match(news, /<ItemList items=\{own\.slice\(0,limit\)\}/);
   assert.match(news, /key: "events", title: "事件进展"/);  // stages move into the folded references
 });
 

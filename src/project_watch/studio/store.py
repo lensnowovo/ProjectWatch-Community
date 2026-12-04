@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from project_watch.studio.events import news_date_sql, recent_news_sql
+from project_watch.studio.events import news_date_sql, periodic_filing, quote_page, recent_news_sql
 from project_watch.studio.normalize import normalize_metric
 
 # Publication dates, not acquisition time, prioritize limited news reading.
@@ -346,6 +346,10 @@ class StudioStore:
         db = sqlite3.connect(self.db_path, timeout=10, factory=FencedConnection)
         db.guard = guard
         db.row_factory = sqlite3.Row
+        db.create_function("studio_quote_page", 2, quote_page, deterministic=True)
+        db.create_function("studio_periodic_filing", 1,
+                           lambda title: json.dumps(value) if (value := periodic_filing(title)) else None,
+                           deterministic=True)
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("PRAGMA busy_timeout = 10000")
         return db
@@ -967,6 +971,15 @@ class StudioStore:
                 (project_id,)).fetchall()
         return {r["category"]: r["n"] for r in rows}
 
+    def event_revision(self, project_id: str) -> str:
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT count(*),max(updated_at),sum(status='new'),sum(status='dismissed') "
+                             "FROM studio_events WHERE project_id=?",
+                             (project_id,)).fetchone()
+            generation = db.execute('SELECT generation FROM studio_dependency_state WHERE project_id=?',
+                                    (project_id,)).fetchone()
+        return digest([list(row), generation[0] if generation else 0])
+
     # ---------- article bodies ----------
     def item_by_key(self, project_id: str, key: str) -> dict | None:
         with closing(self._connect()) as db:
@@ -1215,7 +1228,8 @@ class StudioStore:
         return event_id
 
     def attach_to_event(self, event_id: str, item_ids: list[str], *, importance: str,
-                        impact: str = "", summary: str = "", execution=None, split_event=None) -> str | None:
+                        impact: str = "", summary: str = "", execution=None, split_event=None,
+                        earlier_filing_date=None) -> str | None:
         rank = {"major": 0, "notable": 1, "routine": 2}
         with closing(self._connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
@@ -1242,6 +1256,10 @@ class StudioStore:
                  now(), 1 if upgraded else 0, 1 if upgraded and importance == "major" else 0, event_id))
             db.executemany("UPDATE studio_items SET event_id=? WHERE id=? AND project_id=?",
                            [(event_id, i, row['project_id']) for i in item_ids])
+            # A rediscovered original anchors the same filing before a dated reprint.
+            if earlier_filing_date:
+                db.execute("UPDATE studio_events SET event_at=? WHERE id=? AND julianday(?)<julianday(event_at)",
+                           (earlier_filing_date, event_id, earlier_filing_date))
             # An undated event takes the earliest publication date its reports now carry.
             db.execute("UPDATE studio_events SET event_at=? WHERE id=? AND COALESCE(event_at,'')=''",
                        (_earliest_published(db, row['project_id'], [*item_ids, *[r[0] for r in db.execute(
@@ -1365,7 +1383,7 @@ class StudioStore:
             if own_connection:
                 db.execute("BEGIN IMMEDIATE")
             mode = db.execute('SELECT execution_mode FROM studio_projects WHERE project_id=?', (project_id,)).fetchone()
-            if mode and mode[0] == 'agent':
+            if mode and mode[0] == 'agent' and not (kind == 'analyze' and input_version.startswith('agent-analysis:')):
                 return {'id': None, 'project_id': project_id, 'kind': kind, 'status': 'agent_required'}
             if once_per_input:
                 if not input_version:
@@ -1473,8 +1491,18 @@ class StudioStore:
             # lane, so the round waits for one job, not the lane.
             row = db.execute(f"""SELECT j.* FROM studio_jobs j
                 LEFT JOIN studio_projects p ON p.project_id=j.project_id
-                WHERE j.status='queued' AND (j.retry_after IS NULL OR j.retry_after<=?) AND COALESCE(p.execution_mode,'api')='api' AND j.kind IN ({marks})
-                AND (j.kind='internal' OR COALESCE(p.status,'active')='active'){lane_filter}{unfinished}
+                WHERE j.status='queued' AND (j.retry_after IS NULL OR j.retry_after<=?)
+                AND (COALESCE(p.execution_mode,'api')='api' OR
+                     (p.execution_mode='agent' AND p.status!='removed' AND j.kind='analyze' AND j.input_version LIKE 'agent-analysis:%'))
+                AND j.kind IN ({marks})
+                AND NOT (j.kind='page_summary' AND EXISTS (
+                    SELECT 1 FROM studio_jobs owner JOIN studio_job_checkpoints cp ON cp.job_id=owner.id
+                    WHERE owner.project_id=j.project_id AND owner.kind='analyze' AND j.input_version='analyze:'||owner.id
+                    AND owner.status IN ('queued','running') AND cp.stage='shared-public-facts-plan-v1'
+                    AND NOT EXISTS (SELECT 1 FROM studio_job_checkpoints done WHERE done.job_id=owner.id
+                                    AND done.stage='shared-public-facts-v1')))
+                AND (j.kind='internal' OR COALESCE(p.status,'active')='active' OR
+                     (p.execution_mode='agent' AND j.kind='analyze' AND j.input_version LIKE 'agent-analysis:%')){lane_filter}{unfinished}
                 ORDER BY CASE WHEN j.started_at IS NOT NULL AND EXISTS (SELECT 1 FROM studio_jobs w WHERE w.project_id=j.project_id
                                   AND w.id!=j.id AND w.status='queued' AND w.kind IN ({rounds})) THEN 0 ELSE 1 END,
                          CASE WHEN NOT ? THEN 0 WHEN j.kind IN ('brief','report') THEN 0

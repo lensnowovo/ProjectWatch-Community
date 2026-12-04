@@ -5,7 +5,7 @@ import './trackSignalRows.css';
 const TONES = { good: '顺风', bad: '逆风', neutral: '中性', unknown: '未明' };
 
 /** Record counts are coverage, not a proxy for market growth. Keep time windows explicit. */
-export function TrackSignalRows({ data, onOpen }: { data: TrackView; onOpen: (cell: TrackCell) => void }) {
+export function TrackSignalRows({ data, onOpen, showImpact }: { data: TrackView; onOpen: (cell: TrackCell) => void; showImpact?: boolean }) {
   const impacts = data.cells.filter(cell => cell.for_us?.trim());
   const range = data.quarters.length ? `${data.quarters[0]} — ${data.quarters[data.quarters.length - 1]}` : '';
   return <div className="tsr">
@@ -29,6 +29,6 @@ export function TrackSignalRows({ data, onOpen }: { data: TrackView; onOpen: (ce
       </li>;
     })}</ul>
     {range && <div className="tsr-range">季度收录数 <span>{range}</span></div>}
-    {!!impacts.length && <details className="tsr-impact"><summary>对公司的影响<span>{impacts.length} 项</span></summary><dl>{impacts.map(cell => <div key={cell.key}><dt>{cell.label}</dt><dd>{cell.for_us}</dd></div>)}</dl></details>}
+    {!!impacts.length && <details className="tsr-impact" open={showImpact || undefined}><summary>对公司的影响<span>{impacts.length} 项</span></summary><dl>{impacts.map(cell => <div key={cell.key}><dt>{cell.label}</dt><dd>{cell.for_us}</dd></div>)}</dl></details>}
   </div>;
 }

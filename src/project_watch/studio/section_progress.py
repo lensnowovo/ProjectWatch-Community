@@ -21,7 +21,7 @@ def outcome_state(outcome):
 def states(db, job):
     if not job:
         return {}, {}
-    from project_watch.studio import analyze_job
+    from project_watch.studio import agent_analysis, analyze_job
     from project_watch.studio.analyze_job import PUBLICATION, RESULT
     execution = JobExecution(None, job)
     publication = execution.read_checkpoint(PUBLICATION, db=db) or {}
@@ -39,7 +39,10 @@ def states(db, job):
     # Whichever checkpoint is read (final publication, in-progress delivery or a partial
     # result), a section this job retired reads as retired, never as kept or unknown.
     retired = set((execution.read_checkpoint(analyze_job.SECTION_SCOPE, db=db) or {}).get('retired', ()))
-    for name in section_analysis.SECTIONS:
+    plan = execution.read_checkpoint(agent_analysis.INPUT, db=db)
+    targets = (plan['sections'] if plan and plan.get('peer_editorial') in agent_analysis.PEER_PROTOCOLS
+               else section_analysis.SECTIONS)
+    for name in targets:
         if name in retired:
             sections[name] = 'retired'
             continue

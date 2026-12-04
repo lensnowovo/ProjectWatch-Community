@@ -1,13 +1,21 @@
 import { validationMessage } from "./entityValidation";
 export type Importance = "major" | "notable" | "routine";
 export interface CodexStatus { available: boolean; logged_in: boolean; version: string }
+export const AGENT_NAMES = { codex: "Codex", workbuddy: "WorkBuddy" } as const;
+export type AgentClient = keyof typeof AGENT_NAMES;
+export interface AnalysisTarget { name: string; host: string; binding: string }
 export interface AgentRun {
   id: string; trigger: "created" | "manual" | "schedule"; status: "queued" | "running" | "done" | "failed" | "unknown" | "cancelled";
   created_at: string; started_at: string | null; finished_at: string | null; summary: string; error: string;
   input_tokens: number | null; output_tokens: number | null;
+  delivery?: { state: "complete" | "partial" | "unverified"; news: number; pages: string[]; judgments: string[];
+    relations: number; brief: boolean; research_notes: string[] } | null;
+  analysis?: { status: string; outcome: "complete" | "partial" | null; pages: string[]; judgments: string[] } | null;
+  trace?: { web_searches: number; rejected_writes: number; cached_input_tokens: number | null } | null;
 }
 export interface AgentAuto {
-  enabled: boolean; connection_id: string | null; cadence_days: number; runs: AgentRun[];
+  enabled: boolean; analyze_with_model?: boolean; hybrid_available?: boolean; analysis_target?: AnalysisTarget | null;
+  analysis_needs_authorization?: boolean; connection_id: string | null; cadence_days: number; runs: AgentRun[];
   active: AgentRun | null; last: AgentRun | null; next_at: string | null;
 }
 export type Category = "company" | "competitor" | "chain" | "industry" | "policy" | "paper" | "trial" | "patent";
@@ -52,6 +60,7 @@ export interface Brief {
   headline: string;
   tone: "positive" | "neutral" | "watch" | "negative";
   summary: string;
+  summary_refs?: InsightRef[];
   changes: { text: string; refs: BriefRef[] }[];
   watch: { text: string; refs: BriefRef[] }[];
   stale_removed?: number;
@@ -283,6 +292,7 @@ export interface InsightAnalysis {
     competition_window?: { months?: number; basis: string };
     /** Who did what, and what it changes for us. Entries without impact are dropped upstream. */
     competition_signals?: { peer: string; event: string; impact: string; refs: InsightRef[] }[];
+    summary_refs?: InsightRef[];
     competition_status?: 'produced' | 'empty' | 'omitted' };
   technology: InsightDisplay & { route: string; maturity: string; consensus: string; confidence: Confidence; summary: string;
     academic: InsightPoint[]; industry: InsightPoint[]; risks: InsightPoint[] };
@@ -491,6 +501,7 @@ export interface CollectionReport {
 }
 
 export interface ProjectDetail {
+  event_revision?: string;
   page_summaries?: Record<string, {text:string; details?:{text:string;refs:InsightRef[]}[]; refs:InsightRef[]; date:string; historical:boolean}>;
   editorial_summaries?: Record<string, {text:string; details?:{text:string;refs:InsightRef[]}[]; refs:InsightRef[]; date:string; historical:boolean; editorial:true}>;
   research_source_counts?: Partial<Record<'paper' | 'patent' | 'trial', number>>;
@@ -607,13 +618,21 @@ export interface Candidate {
   reason: string;
   evidence: string[];
   registry?: boolean;
+  corroborated?: boolean;
 }
 export interface ResolveResult {
   query: string;
   method: "registry" | "ai_search" | "manual";
   candidates: Candidate[];
   notes: string;
+  identity_notes?: string;
 }
+export type ProjectEntryEntity = {
+  legal_name: string;
+  entity_source?: "registry" | "ai_search" | "manual";
+  credit_code?: string;
+  location?: string;
+};
 export interface Preset {
   id: string;
   label: string;
@@ -622,10 +641,16 @@ export interface Preset {
   model: string;
   hint?: string;
 }
+export type ProjectMode = "api" | "agent" | "hybrid";
 export interface SettingsView {
+  attachment_analysis_binding?: string;
   active_model_profile?: string;
   model_profiles?: (SettingsView['model'] & { id: string })[];
-  preferred_mode?: "api" | "agent";
+  preferred_mode?: ProjectMode;
+  hybrid_supported?: boolean;
+  hybrid_model_ready?: boolean;
+  hybrid_model_target?: AnalysisTarget | null;
+  hybrid_collector?: AgentClient | null;
   model: { protocol: string; base_url: string; model: string; api_key: string; max_output_tokens?: number; ready: boolean };
   search: { provider: string; api_key: string; providers?: string[]; keys?: Record<string, string>; ready?: boolean; mode?: string; google_news?: boolean; openalex_key?: string };
   registry: { provider: string; api_key: string };
@@ -903,12 +928,19 @@ export const api = {
   revokeAgent: (id: string, grant: string) => request("DELETE", `/api/studio/projects/${id}/agent-grants/${grant}`),
   codexStatus: (refresh = false) => request<CodexStatus>("GET", `/api/studio/agent/codex${refresh ? "?refresh=true" : ""}`),
   agentAuto: (id: string) => request<AgentAuto>("GET", `/api/studio/projects/${id}/agent-auto`),
-  setAgentAuto: (id: string, body: { enabled: boolean; connection_id?: string; cadence_days?: number; run_now?: boolean }) =>
+  setAgentAuto: (id: string, body: { enabled: boolean; connection_id?: string; cadence_days?: number; run_now?: boolean;
+    analyze_with_model?: boolean; expected_analysis_binding?: string }) =>
     request<AgentAuto>("PUT", `/api/studio/projects/${id}/agent-auto`, body),
   runAgent: (id: string) => request<AgentAuto>("POST", `/api/studio/projects/${id}/agent-runs`),
   cancelAgentRun: (id: string, run: string) => request<AgentAuto>("POST", `/api/studio/projects/${id}/agent-runs/${run}/cancel`),
-  createAgentProject: (name: string, drafts: string[]) => request<Project>("POST", "/api/studio/projects", {
-    entity: { legal_name: name }, consent: true, execution_mode: "agent", draft_ids: drafts,
+  createAgentProject: (entity: ProjectEntryEntity, drafts: string[], newProjectOnly = false) => request<Project>("POST", "/api/studio/projects", {
+    entity, consent: true, execution_mode: "agent", draft_ids: drafts,
+    ...(newProjectOnly ? { new_project_only: true } : {}),
+  }),
+  createNewApiProject: (entity: ProjectEntryEntity,
+    drafts: string[], attachmentAnalysisBinding: string) =>
+    request<Project>("POST", "/api/studio/projects", {
+    entity, consent: true, draft_ids: drafts, new_project_only: true, attachment_analysis_binding: attachmentAnalysisBinding,
   }),
   saveSettings: (patch: unknown) => request<SettingsView>("PUT", "/api/studio/settings", patch),
   testSettings: () =>

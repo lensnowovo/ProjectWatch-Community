@@ -15,6 +15,9 @@ def source(tmp_path):
     bits.mkdir(parents=True)
     (bits / "Wave.tsx").write_text("// synthetic component\n")
     (bits / "LICENSE-react-bits.md").write_text("Synthetic permission for Wave\n")
+    animation = frontend / "src/vendor/ascii-sharks"
+    animation.mkdir(parents=True)
+    (animation / "LICENSE").write_text("Synthetic animation permission\n")
     fonts = frontend / "src/fonts"
     fonts.mkdir()
     (fonts / "OFL-test.txt").write_text("Synthetic font permission\n")
@@ -35,6 +38,7 @@ def test_runtime_closure_and_copyright_are_included(source):
     assert "Synthetic copyright" in text
     assert "Synthetic package permission" in text
     assert "Synthetic font permission" in text
+    assert "Synthetic animation permission" in text
     assert "build-only" not in text
 
 

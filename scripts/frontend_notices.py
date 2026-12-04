@@ -46,6 +46,10 @@ def render(root: Path) -> str:
         if not re.search(rf"\b{re.escape(name)}\b", attribution):
             raise NoticeError(f"Unlisted React Bits component: {name}")
     sections += ["React Bits adapted components: " + ", ".join(components), attribution]
+    sharks = frontend / "src/vendor/ascii-sharks/LICENSE"
+    sections.append("Vendored animation: ascii-sharks (MIT)\n"
+                    "https://github.com/stackedlol/ascii-sharks/tree/fff1af0a4d1ba6315d02982bd904b83ca016a14e\n\n"
+                    + read(sharks))
     fonts = sorted((frontend / "src/fonts").glob("OFL-*.txt"))
     if not fonts:
         raise NoticeError("Missing font license files")

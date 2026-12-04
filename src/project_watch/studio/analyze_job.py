@@ -357,7 +357,14 @@ def affected_sections(store, pid, collect_job_id):
     return {s for c in categories for s in AFFECTS.get(c, SECTIONS)}
 
 
-def sections(pipeline, execution, llm, context, affected=None):
+def judgment_system(execution, generator):
+    from project_watch.studio.judgment_review import DATED_GUIDANCE
+
+    dated = (execution.read_checkpoint(PROTOCOL) or {}).get('dated_claims')
+    return generator.SYSTEM + GUIDANCE + (DATED_GUIDANCE if dated else '')
+
+
+def sections(pipeline, execution, llm, context, affected=None, *, strict_targets=False):
     """Draft over the selected material, review each section, publish the approved ones.
 
     With ``affected`` (an automatic round) only those sections, and any without a
@@ -383,16 +390,16 @@ def sections(pipeline, execution, llm, context, affected=None):
     if not selected['materials']:
         return dict(status='no_material', reason='no_relevant_material', coverage=selected['coverage'])
     sources = section_analysis.numbered(selected)
-    retained = section_analysis.retained_sections(execution.store, pid, selected)
+    retained = {} if strict_targets else section_analysis.retained_sections(execution.store, pid, selected)
     # A retired section is neither drafted nor kept as a cross-check peer: it is no longer maintained.
     retained = {name: record for name, record in retained.items() if name not in retired}
     targets = [s for s in section_analysis.SECTIONS
-               if s not in retired and (affected is None or s in affected or s not in retained)]
+               if s not in retired and (affected is None or s in affected or (not strict_targets and s not in retained))]
     # An automatic round may draft only what each target's published version has not covered.
     # Once frozen, the plan's targets stand: a later change in which items are relevant
     # must not skip drafts already sent or change their request identity.
     plan = execution.read_checkpoint(incremental_drafting.PLAN)
-    if plan is None and affected is not None and targets:
+    if plan is None and affected is not None and targets and not strict_targets:
         plan = incremental_drafting.plan(execution, context, selected, sources, targets)
     draft_sources, seed, drafting = sources, None, selected
     if plan is not None:
@@ -420,7 +427,8 @@ def sections(pipeline, execution, llm, context, affected=None):
         execution.checkpoint_chunked(PUBLICATION, publication)
         return publication
     project = pipeline.store.get_project(pid) or {}
-    company = {k: project.get(k) for k in ('name', 'legal_name', 'short_name', 'industry', 'description')}
+    keys = ('name', 'legal_name', 'short_name', 'industry')
+    company = {k: project.get(k) for k in (keys if strict_targets else (*keys, 'description'))}
     from project_watch.studio.judgment_delivery import deliver_batches, enabled
     # Review and publication always see the whole frozen selection: citation support,
     # counterevidence and cross-section checks are unchanged by incremental drafting.
@@ -429,7 +437,7 @@ def sections(pipeline, execution, llm, context, affected=None):
             deliver_batches(pipeline, execution, llm, company, sources, drafting, targets, retained, guard,
                             draft_sources=draft_sources, seed=seed), retired)
     else:
-        draft = draft_sections(execution, llm, generator.SYSTEM + GUIDANCE, company, draft_sources, drafting, targets,
+        draft = draft_sections(execution, llm, judgment_system(execution, generator), company, draft_sources, drafting, targets,
                                seed=seed)
         if incremental_drafting.seed_stands(execution, seed):
             publication = _mark_retired(seed_kept(execution, drafting, targets), retired)
@@ -486,6 +494,8 @@ def publish_draft(pipeline, execution, llm, draft, sources, selected, targets, r
     # section must not hold them back. Keep sibling evidence for cross-checks.
     def needs_repair(name):
         outcome = outcomes[name]
+        if name == 'position' and _review_version(execution) >= 6:
+            return False  # A scoped lead is selected from reviewed items, never redrafted.
         return name in raw and (_summary_problem(name, outcome) or
             (outcome['status'] == 'approved' and _normalization_problem(
                 generator, name, raw[name], sources, modern=_review_version(execution) >= 2)))
@@ -726,7 +736,7 @@ def _unmatched(store, pid, ids):
     return unmatched
 
 
-def triage_all(pipeline, pid, llm, project, plan, stage, item_ids):
+def triage_all(pipeline, pid, llm, project, plan, stage, item_ids, *, progressive=False):
     """A real round collects hundreds of items; review them in fixed, ordered chunks.
 
     A verdict that cannot be matched to its source may belong to another item.
@@ -734,14 +744,20 @@ def triage_all(pipeline, pid, llm, project, plan, stage, item_ids):
     match stays listed as 待核实.
     """
     ordered = sorted(item_ids)
+    options = {}
+    if progressive:
+        def publish(reviewed):
+            pipeline.cluster(pid, llm, stage, reviewed_ids=reviewed)
+        options['on_reviewed'] = publish
+        publish(item_ids)  # A previous run may stop after saving the triage verdict.
     for start in range(0, len(ordered), TRIAGE_CHUNK):
         chunk = set(ordered[start:start + TRIAGE_CHUNK])
-        pipeline.triage(pid, llm, project, plan, stage, item_ids=chunk)
+        pipeline.triage(pid, llm, project, plan, stage, item_ids=chunk, **options)
         unmatched = _unmatched(pipeline.store, pid, chunk) if chunk and getattr(llm, 'ready', False) else set()
         if unmatched:
             pipeline.store.reopen_triage(pid, unmatched)
             pipeline.triage(pid, llm, project, plan, stage, item_ids=unmatched, batch_size=RESCREEN_BATCH,
-                            note=RESCREEN_NOTE)
+                            note=RESCREEN_NOTE, **options)
 
 
 def _review_version(execution):
@@ -753,7 +769,7 @@ def freeze_review_protocol(execution, batch, *, fresh):
     if execution.read_checkpoint(REVIEW_PROTOCOL) is not None:
         return
     from project_watch.studio.execution import JobExecution
-    version = 5 if fresh else 1
+    version = 8 if fresh else 1
     with closing(execution.store._connect()) as db:
         if db.execute('SELECT 1 FROM studio_job_calls WHERE job_id=? LIMIT 1', (execution.job['id'],)).fetchone():
             version = 1
@@ -765,7 +781,11 @@ def freeze_review_protocol(execution, batch, *, fresh):
             for row in previous:
                 saved = JobExecution(execution.store, {'id': row[0]}).read_checkpoint(REVIEW_PROTOCOL, db=db)
                 version = min(version, (saved or {}).get('version', 1))
-    execution.checkpoint(REVIEW_PROTOCOL, {'version': version})
+    protocol = {'version': version}
+    if version >= 6:
+        company = execution.store.get_project(execution.job['project_id']) or {}
+        protocol['position_company'] = {key: company.get(key) for key in ('name', 'legal_name')}
+    execution.checkpoint(REVIEW_PROTOCOL, protocol)
 
 
 def freeze_section_scope(execution, batch, *, fresh):
@@ -848,6 +868,8 @@ def freeze_summary_policy(execution, batch, *, fresh):
 
 
 def run(pipeline, execution):
+    from project_watch.studio.agent_analysis import is_job
+    from project_watch.studio.agent_analysis import run as run_agent_analysis
     from project_watch.studio.step_outcomes import CHECKPOINT as FAILURES
     from project_watch.studio.step_outcomes import attempt
     pid = execution.job['project_id']
@@ -871,10 +893,17 @@ def run(pipeline, execution):
         if legacy_unknown:
             raise ModelError('旧分析请求结果不明，已保留材料；未切换请求协议或重发', code='unknown_not_resent')
     fresh = execution.read_checkpoint(PROTOCOL) is None
+    hybrid = is_job(execution.job)
     if fresh:
         if execution.read_checkpoint(SNAPSHOT) or any(u.get('unknown', 0) for u in execution.usage().values()):
             raise ValueError('existing analysis state retained; unsafe to change request protocol')
-        execution.checkpoint(PROTOCOL, {'version': 2})
+        progressive = bool(batch and str(execution.job.get('input_version', '')).startswith('collect:'))
+        with closing(execution.store._connect()) as db:
+            previous = db.execute("SELECT 1 FROM studio_job_calls c JOIN studio_jobs j ON j.id=c.job_id "
+                                  "WHERE j.project_id=? AND j.kind='analyze' AND j.input_version IN (?,?) LIMIT 1",
+                                  (pid, 'collect:' + batch, 'redo:' + batch)).fetchone() if batch else None
+        execution.checkpoint(PROTOCOL, {'version': 2, 'progressive_events': progressive and not previous,
+                                        'dated_claims': not previous})
     freeze_review_protocol(execution, batch, fresh=fresh)
     from project_watch.studio.review_source_traversal import freeze_scope
     freeze_scope(execution)
@@ -888,6 +917,10 @@ def run(pipeline, execution):
     # A frozen request may block judgment delivery, not independent round cleanup.
     # Keep the failure under the same boundary that owns section publication.
     attempt(execution, 'sections', lambda: freeze_mode(execution))
+    if hybrid:
+        result = run_agent_analysis(pipeline, execution)
+        execution.checkpoint(RESULT, result)
+        return result
     _, _, llm, _ = pipeline.tools()
     collect_job_id = _collect_job(execution)
     project = pipeline.store.get_project(pid) or {}
@@ -901,7 +934,8 @@ def run(pipeline, execution):
     if snapshot is None:
         # Without a model, items stay visible and grouping uses titles only.
         attempt(execution, 'triage', lambda: triage_all(
-            pipeline, pid, llm, project, _plan(pipeline, execution, collect_job_id), stage, item_ids))
+            pipeline, pid, llm, project, _plan(pipeline, execution, collect_job_id), stage, item_ids,
+            progressive=bool(execution.read_checkpoint(PROTOCOL).get('progressive_events'))))
         stage('整理事件')
         attempt(execution, 'cluster', lambda: pipeline.cluster(pid, llm, stage))
     if not llm.ready:
@@ -918,15 +952,24 @@ def run(pipeline, execution):
         execution.checkpoint(SNAPSHOT, {'id': snapshot['id'], 'materials': len(snapshot['materials'])})
         snapshot = {'id': snapshot['id']}
     context = material_snapshot.read(pipeline.store, pid, snapshot['id'])
-    if context['materials']:
+    from project_watch.studio.shared_public_facts import historical_hold, prepare
+
+    hold_shared = not explicit_redo(execution.job) and historical_hold(execution, batch)
+    if context['materials'] and not hold_shared:
+        prepare(pipeline, execution, llm, context)
         # The page editor can publish from screened material even if a later section fails.
         pipeline.store.enqueue(pid, 'page_summary', input_version='analyze:' + execution.job['id'], once_per_input=True)
     stage('分栏分析')
     # A round the schedule or a collection started redoes only what its new material touches;
     # a re-analysis or analysis the owner asked for redoes everything.
     automatic = str(execution.job.get('input_version') or '').startswith('collect:')
-    completed, publication = attempt(execution, 'sections', lambda: sections(pipeline, execution, llm, context,
-                           affected=affected_sections(pipeline.store, pid, collect_job_id) if automatic else None))
+    def publish_sections():
+        if hold_shared:
+            raise ModelError('本批仍有结果待确认的共享证据请求，保留已有结果', code='unknown_not_resent')
+        return sections(pipeline, execution, llm, context,
+                        affected=affected_sections(pipeline.store, pid, collect_job_id) if automatic else None)
+
+    completed, publication = attempt(execution, 'sections', publish_sections)
     if not completed:
         from project_watch.studio.section_analysis import SECTIONS
         # An older protocol can exit after publishing some sections. Its result

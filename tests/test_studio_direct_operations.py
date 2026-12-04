@@ -37,6 +37,93 @@ def test_repeated_clicks_replay_without_provider_calls(tmp_path, endpoint, body)
         assert COMPANY not in json.dumps(records, ensure_ascii=False)
 
 
+def test_resolve_does_not_return_candidates_after_unknown_registry_call(tmp_path):
+    app, original = make_app(tmp_path)
+    registry_calls = []
+
+    def transport(method, url, headers, body, timeout):
+        if url.startswith('https://open.api.tianyancha.com/'):
+            registry_calls.append(True)
+            raise HttpError('request_outcome_unknown')
+        return original(method, url, headers, body, timeout)
+
+    app.state.studio_pipeline.http_factory = lambda _: Http(transport)
+    with TestClient(app) as client:
+        configure(client)
+        response = client.put('/api/studio/settings', json={
+            'registry': {'provider': 'tianyancha', 'api_key': 'synthetic-registry'},
+        })
+        assert response.status_code == 200
+        first = client.post('/api/studio/resolve', json={'name': COMPANY})
+        second = client.post('/api/studio/resolve', json={'name': COMPANY})
+        assert first.status_code == second.status_code == 409
+        assert first.json()['operation_status'] == second.json()['operation_status'] == 'unknown'
+        assert first.json()['operation_id'] == second.json()['operation_id']
+        assert registry_calls == [True]
+        assert client.get('/api/studio/projects').json() == []
+
+
+def test_resolve_holds_unknown_paid_search_even_when_model_returns_candidates(tmp_path):
+    app, transport = make_app(tmp_path)
+    transport.search_failure = 'offline'
+    with TestClient(app) as client:
+        configure(client)
+        first = client.post('/api/studio/resolve', json={'name': COMPANY})
+        assert first.status_code == 409
+        assert first.json()['operation_status'] == 'unknown'
+        assert any(call['host'] == 'open.bigmodel.cn' for call in transport.calls)
+        before = len(transport.calls)
+        second = client.post('/api/studio/resolve', json={'name': COMPANY})
+        assert second.status_code == 409
+        assert second.json()['operation_id'] == first.json()['operation_id']
+        assert len(transport.calls) == before
+        assert client.get('/api/studio/projects').json() == []
+
+
+def test_quick_manual_project_is_provisional_and_same_name_does_not_merge(tmp_path):
+    app, transport = make_app(tmp_path)
+    pipeline = app.state.studio_pipeline
+    with TestClient(app) as client:
+        payload = {'entity': {'legal_name': COMPANY}, 'consent': True, 'new_project_only': True}
+        response = client.post('/api/studio/projects', json=payload)
+        assert response.status_code == 201
+        project_id = response.json()['id']
+        subject = pipeline.objects.ensure_subject(project_id)
+        assert subject['name'] == COMPANY
+        assert subject['user_override'] is False
+        detail = client.get(f'/api/studio/projects/{project_id}').json()
+        assert any(job['kind'] == 'collect' and job['status'] == 'queued' for job in detail['jobs'])
+        assert client.post('/api/studio/projects', json={**payload, 'execution_mode': 'agent'}).status_code == 409
+        assert client.get(f'/api/studio/projects/{project_id}').json()['project']['execution_mode'] == 'api'
+        assert transport.calls == []
+
+
+def test_quick_attachments_are_only_analyzed_by_the_approved_model(tmp_path):
+    app, _ = make_app(tmp_path)
+    pipeline = app.state.studio_pipeline
+    with TestClient(app) as client:
+        settings = configure(client).json()
+        before = settings['attachment_analysis_binding']
+        draft = client.post('/api/studio/drafts', files={
+            'file': ('synthetic.txt', b'Synthetic local attachment', 'text/plain'),
+        }).json()
+        payload = {'entity': {'legal_name': COMPANY}, 'consent': True, 'new_project_only': True,
+                   'draft_ids': [draft['draft_id']], 'attachment_analysis_binding': before}
+        rotated = client.put('/api/studio/settings', json={'model': {
+            **settings['model'], 'model': 'synthetic-rotated', 'api_key': 'synthetic-new-key',
+        }})
+        after = rotated.json()['attachment_analysis_binding']
+        assert before and after and before != after
+        assert client.post('/api/studio/projects', json=payload).status_code == 409
+        assert client.get('/api/studio/projects').json() == []
+        response = client.post('/api/studio/projects', json={**payload, 'attachment_analysis_binding': after})
+        assert response.status_code == 201
+        project_id = response.json()['id']
+        source_id = pipeline.repository.list_sources(project_id)[0].id
+        assert pipeline.store.source_analysis_allowed(project_id, source_id, after)
+        assert not pipeline.store.source_analysis_allowed(project_id, source_id, before)
+
+
 def test_concurrent_claims_dispatch_only_once_and_do_not_block_other_inputs(tmp_path):
     app, _ = make_app(tmp_path)
     pipeline = app.state.studio_pipeline
@@ -249,3 +336,56 @@ def test_partial_commercial_receipt_is_not_full_success(tmp_path):
     with closing(store._connect()) as db:
         view = projection(db, store.jobs(project.id)[0])
     assert view['state'] == 'partial' and '部分来源' in view['label']
+
+def test_pre_send_failure_is_audited_without_usage_and_can_retry(tmp_path):
+    app, original = make_app(tmp_path)
+    attempted = []
+    reachable = False
+
+    def transport(method, url, headers, body, timeout):
+        attempted.append(url)
+        if 'open.bigmodel.cn' in url and not reachable:
+            raise HttpError('connection_not_sent', transport_phase='connect_or_headers')
+        return original(method, url, headers, body, timeout)
+
+    app.state.studio_pipeline.http_factory = lambda _: Http(transport)
+    with TestClient(app) as client:
+        configure(client)
+        first = client.post('/api/studio/settings/test?scope=setup')
+        assert first.status_code == 200, first.text
+        assert '本次请求未发出' in first.json()['model']['message']
+        assert first.json()['search_bocha']['ok']
+        operation_id = first.headers['X-ProjectWatch-Operation']
+        assert client.get('/api/studio/usage').json()['days'] == []
+        receipt = client.get('/api/studio/operations').json()[0]
+        assert (receipt['status'], receipt['requests'], receipt['unknown']) == ('not_sent', 1, 0)
+        with closing(app.state.studio_store._connect()) as db:
+            assert db.execute('SELECT status FROM studio_direct_model_calls').fetchone()[0] == 'not_sent'
+            assert db.execute("SELECT count(*) FROM studio_direct_calls WHERE status='not_sent'").fetchone()[0] == 1
+        reachable = True
+        second = client.post('/api/studio/settings/test?scope=setup')
+        assert second.status_code == 200 and second.json()['model']['ok']
+        assert second.headers['X-ProjectWatch-Operation'] != operation_id
+        assert sum('api.bochaai.com' in url for url in attempted) == 1
+        assert client.get('/api/studio/usage').json()['total']['calls'] == 1
+        assert client.get('/api/studio/operations').json()[1]['status'] == 'not_sent'
+
+def test_pre_send_failure_returns_network_message_before_project_commit(tmp_path):
+    app, original = make_app(tmp_path)
+
+    def transport(method, url, headers, body, timeout):
+        if 'open.bigmodel.cn' in url:
+            raise HttpError('connection_not_sent', transport_phase='connect_or_headers')
+        return original(method, url, headers, body, timeout)
+
+    app.state.studio_pipeline.http_factory = lambda _: Http(transport)
+    with TestClient(app) as client:
+        configure(client)
+        result = client.post('/api/studio/projects', json={
+            'entity': {'legal_name': COMPANY}, 'consent': True, 'watchpoints': ['研究产品开始交付的时间'],
+        })
+        assert result.status_code == 503, result.text
+        assert result.json()['operation_status'] == 'not_sent'
+        assert '本次请求未发出' in result.json()['detail']
+        assert client.get('/api/studio/usage').json()['total']['calls'] == 0
+        assert app.state.intake_worker.repository.list_projects() == []

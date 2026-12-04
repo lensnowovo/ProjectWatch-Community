@@ -111,19 +111,24 @@ class JobExecution:
         # The legacy argument is accepted for callers, but values never limit work.
         self.budgets = dict.fromkeys(("search", "model", "open_data", "page", "site", "commercial"))
         self.allowed_call_kinds = None  # Capability boundary, independent of accounting.
+        self.admit_new_call = None
         self.last_replay = False
         self.slice_started = time.monotonic()
         self.slice_seconds = 120
 
     @contextmanager
-    def call_scope(self, kinds):
+    def call_scope(self, kinds, *, admission=None):
         """Restrict capabilities temporarily, without creating a request quota."""
         previous = self.allowed_call_kinds
+        previous_admission = self.admit_new_call
         self.allowed_call_kinds = frozenset(kinds) if previous is None else previous & frozenset(kinds)
+        if admission is not None:
+            self.admit_new_call = admission
         try:
             yield
         finally:
             self.allowed_call_kinds = previous
+            self.admit_new_call = previous_admission
 
     def yield_if_due(self):
         if self.stop_requested() or time.monotonic() - self.slice_started >= self.slice_seconds:
@@ -330,6 +335,8 @@ class JobExecution:
             # One rule for every job kind, no cross-job holds (see dispatch.py).
             if self.allowed_call_kinds is not None and kind not in self.allowed_call_kinds:
                 raise HttpError("call_kind_not_permitted")
+            if self.admit_new_call is not None:
+                self.admit_new_call()
             try:
                 dispatch.check(db, self.job, kind, logical_key, provider_hash)
             except dispatch.NotSent as exc:

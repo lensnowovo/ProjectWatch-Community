@@ -44,6 +44,39 @@ def test_agent_create_has_no_provider_work_or_changed_existing_state(tmp_path, m
     assert web.put('/api/studio/settings', json={'preferred_mode': 'bad'}).status_code == 422
 
 
+def test_default_mode_persists_without_starting_projects_or_reauthorizing_existing_ones(tmp_path):
+    from project_watch.studio.settings import SettingsStore
+
+    app, web, pid = setup(tmp_path)
+    store = app.state.studio_store
+    original = store.get_project(pid)
+    runner = app.state.agent_runner
+    runner.hybrid_available = True
+    response = web.put('/api/studio/settings', json={'preferred_mode': 'hybrid'})
+    assert response.status_code == 200
+    assert response.json()['preferred_mode'] == 'hybrid'
+    assert response.json()['hybrid_model_ready'] is False
+    # Previous builds can still open the exact settings file as Agent.
+    assert json.loads((tmp_path / 'settings.json').read_text(encoding='utf-8'))['preferred_mode'] == 'agent'
+    assert SettingsStore(tmp_path / 'settings.json').load().project_mode == 'hybrid'
+
+    model = {'protocol': 'openai', 'base_url': 'https://open.bigmodel.cn/api/paas/v4',
+             'model': 'glm-test', 'api_key': 'synthetic-only'}
+    response = web.put('/api/studio/settings', json={'model': model})
+    assert response.json()['hybrid_model_ready'] is True
+    assert response.json()['preferred_mode'] == 'hybrid'
+    assert web.post('/api/studio/agent-connection', json={'client': 'workbuddy'}).status_code == 200
+    assert web.get('/api/studio/settings').json()['preferred_mode'] == 'hybrid'
+
+    for mode in ('api', 'agent'):
+        response = web.put('/api/studio/settings', json={'preferred_mode': mode})
+        assert response.json()['preferred_mode'] == mode
+        assert response.json()['hybrid_model_ready'] is True
+        assert SettingsStore(tmp_path / 'settings.json').load().project_mode == mode
+    assert store.get_project(pid) == original
+    assert not runner.runs(pid) and not store.jobs(pid)
+
+
 @pytest.mark.parametrize('client', ['codex', 'workbuddy'])
 def test_connection_and_full_synthetic_roundtrip(tmp_path, client):
     app, web, pid = setup(tmp_path)

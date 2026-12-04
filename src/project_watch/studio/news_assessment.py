@@ -21,6 +21,10 @@ def event_assessment(event, sources):
 
     Legacy/manual major and notable ratings are preserved. No database backfill.
     """
+    from project_watch.studio.events import quote_page
+
+    if sources and all(quote_page(s.get('title'), s.get('url')) for s in sources):
+        return {'importance_status': 'pending', 'importance_reason': '行情页未标注事件日期'}
     assessments = [s.get('extra', {}).get('importance_assessment', {}) for s in sources]
     matching = [a for a in assessments if a.get('status') == 'assessed' and a.get('level') == event['importance']]
     if matching:

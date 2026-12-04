@@ -1,6 +1,6 @@
 import { Skeleton } from "../frame";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { api, type NotifyView, type SettingsView, type UpdateView } from "../api";
+import { AGENT_NAMES, api, type NotifyView, type ProjectMode, type SettingsView, type UpdateView } from "../api";
 import { Page, ThemeToggle, useToast } from "../motion";
 import { ErrorNote, Spinner, useAsync } from "../ui";
 import { Seg } from "../widgets";
@@ -60,8 +60,9 @@ function SoftwareUpdates() {
     {value && value.state !== "unchecked" && <details><summary className="muted small">交接说明</summary><pre style={{ whiteSpace: "pre-wrap" }}>{value.handoff}</pre></details>}
   </div>;
 }
-type SectionId = "model" | "search" | "data" | "notify" | "network";
+type SectionId = "mode" | "model" | "search" | "data" | "notify" | "network";
 type Form = {
+  mode: ProjectMode;
   profile: string;
   model: { protocol: string; base_url: string; model: string; api_key: string; max_output_tokens: number };
   search: { providers: string[]; keys: Record<string, string>; mode: string; google_news: boolean; openalex_key: string; clear_openalex: boolean };
@@ -75,6 +76,7 @@ type Form = {
 };
 
 const SECTIONS: { id: SectionId | "overview" | "interface" | "usage"; label: string }[] = [
+  { id: "mode", label: "默认运行模式" },
   { id: "overview", label: "配置概况" },
   { id: "model", label: "AI 模型" },
   { id: "search", label: "新闻与搜索" },
@@ -85,12 +87,19 @@ const SECTIONS: { id: SectionId | "overview" | "interface" | "usage"; label: str
   { id: "usage", label: "用量" },
 ];
 
+const PROJECT_MODES: { value: ProjectMode; label: string; detail: string }[] = [
+  { value: "api", label: "API", detail: "ProjectWatch 使用模型与搜索 API 采集、分析。" },
+  { value: "agent", label: "Agent", detail: "由你连接的 Agent 研究并写回。" },
+  { value: "hybrid", label: "混合", detail: "Agent 采集公开资料，已配置的模型生成摘要和判断。" },
+];
+
 // Google News is opt-in: titles only, originals unreadable.
 const SEARCH_DEFAULT: Form["search"] = { providers: [], keys: {}, mode: "auto", google_news: false, openalex_key: "", clear_openalex: false };
 
 // Saved values as an editable form; secrets always start empty (empty keeps the stored key).
 function fromSaved(data: SettingsView): Form {
   return {
+    mode: data.preferred_mode ?? "api",
     profile: data.active_model_profile ?? 'default',
     model: { protocol: data.model.protocol, base_url: data.model.base_url, model: data.model.model, api_key: "",
       max_output_tokens: data.model.max_output_tokens ?? 1000000 },
@@ -117,6 +126,7 @@ function changedSections(form: Form, saved: Form): SectionId[] {
   const s = form.search, ss = saved.search;
   const n = form.notify, sn = saved.notify;
   const changed: Record<SectionId, boolean> = {
+    mode: form.mode !== saved.mode,
     model: form.profile !== saved.profile || m.protocol !== sm.protocol || endpoint(m.base_url) !== endpoint(sm.base_url) || m.model !== sm.model
       || m.max_output_tokens !== sm.max_output_tokens || !!m.api_key,
     search: !sameSet(s.providers, ss.providers) || s.mode !== ss.mode || s.google_news !== ss.google_news || typed(s.keys)
@@ -133,7 +143,7 @@ function changedSections(form: Form, saved: Form): SectionId[] {
   return (Object.keys(changed) as SectionId[]).filter((k) => changed[k]);
 }
 
-export default function SettingsPage({ onSaved }: { onSaved: (ready: boolean) => void }) {
+export default function SettingsPage({ onSaved }: { onSaved: (settings: SettingsView) => void }) {
   const { data, error, setData } = useAsync(() => api.settings(), []);
   const usage = useAsync(() => api.usage(), []);
   const [form, setForm] = useState<Form | null>(null);
@@ -172,7 +182,9 @@ export default function SettingsPage({ onSaved }: { onSaved: (ready: boolean) =>
     try {
       const { clear, ...commercial } = form.commercial;
       const { clear_openalex, ...search } = form.search;
-      const next: SettingsView = await api.saveSettings({
+      const modePatch = dirty.includes("mode") ? { preferred_mode: form.mode } : {};
+      const next = await api.saveSettings(dirty.length === 1 && dirty[0] === "mode" ? modePatch : {
+        ...modePatch,
         active_model_profile: form.profile,
         model: form.model, search: clear_openalex ? { ...search, clear_openalex_key: true } : search, registry: form.registry, notify: form.notify,
         commercial: clear.length ? { ...commercial, clear_keys: clear } : commercial,
@@ -181,7 +193,7 @@ export default function SettingsPage({ onSaved }: { onSaved: (ready: boolean) =>
       });
       setData(next);
       toast("设置已保存");
-      onSaved(next.model.ready);
+      onSaved(next);
       return true;
     } catch (e) {
       setSaveError(e);
@@ -230,6 +242,18 @@ export default function SettingsPage({ onSaved }: { onSaved: (ready: boolean) =>
         </nav>
 
         <div className="settings-main">
+          <section className="card card-pad settings-section" id="settings-mode" aria-labelledby="settings-mode-title">
+            <h2 id="settings-mode-title">默认运行模式</h2>
+            <p className="muted small" id="settings-mode-note">用于新建项目。{data.hybrid_collector
+              ? `当前支持由本机 ${AGENT_NAMES[data.hybrid_collector]} 自动采集。` : "当前安装版未启用混合模式。"}</p>
+            <div className="settings-mode-options" role="radiogroup" aria-labelledby="settings-mode-title" aria-describedby="settings-mode-note">
+              {PROJECT_MODES.map(({ value, label, detail }) => <label className="settings-mode-option" key={value}>
+                <input type="radio" name="project-mode" checked={form.mode === value} onChange={() => set("mode", value)} />
+                <span><strong>{label}</strong><small>{detail}</small></span>
+              </label>)}
+            </div>
+          </section>
+
           <details className="card card-pad settings-section settings-secondary" id="settings-overview">
             <summary><strong>配置概况</strong><span className="tag">{data.model.ready ? '模型已配置' : '模型待配置'}</span></summary>
             <div className="settings-secondary-body">

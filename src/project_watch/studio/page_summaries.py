@@ -15,6 +15,7 @@ from project_watch.studio import (
     section_analysis,
 )
 from project_watch.studio.llm import ModelError
+from project_watch.studio.materials import model_binding
 from project_watch.studio.store import digest, now
 
 PREFIX = 'page-summary:'
@@ -162,7 +163,7 @@ def retain_candidates(previous, batch, sources, targets):
     return retained
 
 
-def reviewed_fields(page, value, sources, response, counter):
+def reviewed_fields(page, value, sources, response, counter, *, competition_editorial=False):
     """Select exact reviewed text only. Keep original field paths in the receipt."""
     rows = validate(page, value, sources)
     details = value.get('details', [])
@@ -176,13 +177,20 @@ def reviewed_fields(page, value, sources, response, counter):
     blocked = {issue['field'] for issue in issues}
     checks = {c['field']: c for c in response['checks']}
     selected = {'status': 'ready', 'sentences': [], 'details': []}
+    editorial = competition_editorial and page == 'competition'
+    fact_first = editorial and competition_editorial >= 2
+    lead, repair_basis = False, []
     removed = set()  # sources cited by opening sentences that were not selected
     for field, row in fields.items():
         check = checks[field]
         refs = list(dict.fromkeys(w['ref'] for w in check['evidence'] if isinstance(w.get('ref'), str)))
         group = field.split('.')[1]
+        opening = editorial and field == 'competition.sentences.0.summary'
         if (field in blocked or check['status'] != 'supported' or check.get('inference') in ('partial', 'related')
-                or check.get('standalone') is False or not set(refs).intersection(row['refs'])):
+                or check.get('standalone') is False or not set(refs).intersection(row['refs'])
+                or (editorial and not set(refs) <= set(row['refs']))
+                or (opening and competition_editorial >= 3 and check.get('inference') != 'direct')
+                or (opening and not fact_first and check.get('impact_first') is not True)):
             issues.append({'field': field, 'code': 'summary_not_supported'})
             if group == 'sentences':
                 removed.update(row['refs'])
@@ -197,19 +205,58 @@ def reviewed_fields(page, value, sources, response, counter):
             if group == 'sentences':
                 removed.update(row['refs'])
             continue
-        selected[group].append(dict(text=row['text'], refs=refs))
-    return dict(status='approved' if selected['sentences'] else 'rejected', issues=issues,
-                review=response, counter=counter, selected=selected, candidate_digest=digest(value))
+        verified = dict(text=row['text'], refs=refs)
+        if editorial and group == 'sentences':
+            if opening:
+                if fact_first and check.get('impact_first') is not True:
+                    repair_basis.append(verified)  # A supported fact can still need editing.
+                    continue
+                lead = True
+            elif not lead:
+                repair_basis.append(verified)
+            elif competition_editorial >= 3 and len(selected['sentences']) >= 2:
+                if check.get('standalone') is True:
+                    selected['details'].append(verified)
+                else:
+                    issues.append({'field': field, 'code': 'missing_context'})
+                continue
+            elif check.get('development_adds_fact') is not True:
+                if fact_first and check.get('standalone') is True and all(
+                        item['text'] != verified['text'] for item in selected['sentences']):
+                    selected['details'].append(verified)
+                issues.append({'field': field, 'code': 'summary_repeats_lead'})
+                continue
+        if fact_first and group == 'details' and any(item['text'] == verified['text'] for item in selected['details']):
+            continue
+        selected[group].append(verified)
+    approved = lead if editorial else bool(selected['sentences'])
+    return dict(status='approved' if approved else 'rejected', issues=issues,
+                review=response, counter=counter, selected=selected, candidate_digest=digest(value),
+                **({'repair_basis': repair_basis} if editorial and not approved else {}))
 
 
-def evaluate(page, value, sources, reviewer, *, legacy=False):
+COMPETITION_EDITORIAL = (
+    '竞品摘要第一句写对本公司带来的具体验证机会、商业化进展或竞争约束，'
+    '第二句补充支撑同一影响的具体事件或角色，避免复述。只够写一句时留一句。'
+    '金额、性能等参数放 details。不要转写成 IPO 或融资摘要。涉及历史事件时写明时点。'
+    '缺乏同用途、同指标和可比条件的证据时，不做领先或落后的判断。'
+)
+COMPETITION_FACT_FIRST = (
+    '第一页首句直接以被跟踪公司的变化或影响起笔。获批的意义可写取得特定用途的准入，'
+    '不要推断收入、份额、交付或优势。第二句只补同一主题的一项具体事件，避免复述。'
+    '临床参数、实验条件、金额和产品规格全部写入 details。'
+)
+
+
+def evaluate(page, value, sources, reviewer, *, legacy=False, competition_editorial=False):
     rows = validate(page, value, sources)
     if not rows:
         return {'status': 'no_material'}
     payload = review_payload(page, value, rows, sources)
     counter = reviewer.prepare(payload) if hasattr(reviewer, 'prepare') else {'issues': []}
-    response = reviewer(review_instruction(page, legacy), payload)
-    return reviewed_fields(page, value, sources, response, counter)
+    response = _support(page, value, reviewer, payload, legacy=legacy,
+                        competition_editorial=competition_editorial)
+    return reviewed_fields(page, value, sources, response, counter, competition_editorial=competition_editorial)
 
 
 def review_payload(page, value, rows, sources):
@@ -226,12 +273,43 @@ def review_instruction(page, legacy=False):
     return instruction
 
 
-def _claims(page, candidate, sources, response):
+def _support(page, candidate, reviewer, payload, *, legacy=False, competition_editorial=False):
+    instruction = review_instruction(page, legacy)
+    if competition_editorial and page == 'competition':
+        instruction += '\n' + COMPETITION_EDITORIAL
+        instruction += (' 首句 check 只有直接说出公司影响时才设 impact_first: true。'
+                        '第二句 check 只有补充了支持首句的新事实才设 development_adds_fact: true。')
+        if competition_editorial >= 2:
+            instruction += ('\n首句与第二句的事实支持和编辑质量要分别判断。事实有出处时仍可判 supported，'
+                            '保留其引文供改写。首句如果把日期、参数或事件放在影响前面，impact_first 填 false。'
+                            '第二句含试验参数、金额、规格或复述首句，development_adds_fact 填 false。'
+                            '务必在两条正文 check 各返回两个布尔字段，例如 '
+                            '{"field":"F1","status":"supported","inference":"direct","standalone":true,'
+                            '"impact_first":true,"development_adds_fact":false,"reason":"说明",'
+                            '"evidence":[{"ref":"S1","quote_id":"Q1"}]}。')
+        if competition_editorial >= 3:
+            instruction += page_drafting.DIRECT_COMPETITION_IMPACT + (
+                '\n首句每一项影响都须由引文直接支持。已发生事实后接没有直接引文的商业影响时，'
+                'inference 填 partial，哪怕该推断看起来合理。不要用其他字段的来源补足。')
+        payload = {**payload, 'bound_evidence': {
+            path: candidate[group][int(index)]['refs']
+            for path in payload['fields']
+            for _, group, index, _ in (path.split('.'),)
+        }}
+    return reviewer(instruction, payload)
+
+
+def _claims(page, candidate, sources, response, *, competition_editorial=False):
     """The assertions of a supported candidate that need a counterevidence verdict, by field."""
-    provisional = reviewed_fields(page, candidate, sources, response, {'issues': []})
+    provisional = reviewed_fields(page, candidate, sources, response, {'issues': []},
+                                  competition_editorial=competition_editorial)
     bindings, claims = {}, {}
-    if provisional['status'] == 'approved':
-        excluded = {i['field'] for i in provisional['issues']}
+    if provisional['status'] == 'approved' or provisional.get('repair_basis'):
+        # If the counter pass later vetoes the lead, an otherwise supported
+        # follow-up may still be used as a separate fact for rewriting.
+        excluded = {i['field'] for i in provisional['issues']
+                    if not (page == 'competition' and competition_editorial >= 2
+                            and i['code'] == 'summary_repeats_lead')}
         for check in response['checks']:
             field = check['field']
             if field in excluded:
@@ -260,11 +338,13 @@ class ClaimVerdicts:
     def __init__(self, execution):
         self.execution = execution
         self.responses = {}  # support reviews made while prefetching, reused by the page's own review
+        self.competition_editorial = (execution.read_checkpoint(EXECUTION_PROTOCOL) or {}).get('competition_editorial', False)
 
     def support(self, page, candidate, reviewer, payload):
         key = digest([page, candidate])
         if key not in self.responses:
-            self.responses[key] = reviewer(review_instruction(page), payload)
+            self.responses[key] = _support(page, candidate, reviewer, payload,
+                                           competition_editorial=self.competition_editorial)
         return self.responses[key]
 
     def get(self, key):
@@ -282,6 +362,7 @@ def grouped_outcomes(page, candidates, sources, reviewer, verdicts=None):
     """
     evidence = {ref: {k: v for k, v in source.items() if k != 'text'} for ref, source in sources.items()}
     checked = {}
+    editorial = verdicts is not None and verdicts.competition_editorial
     start, stop = 0, 1
     while start < len(candidates):
         wave = []
@@ -294,7 +375,7 @@ def grouped_outcomes(page, candidates, sources, reviewer, verdicts=None):
             payload = review_payload(page, candidate, rows, sources)
             response = (verdicts.support(page, candidate, reviewer, payload) if verdicts is not None
                         else reviewer(review_instruction(page), payload))
-            bindings, claims = _claims(page, candidate, sources, response)
+            bindings, claims = _claims(page, candidate, sources, response, competition_editorial=editorial)
             for key, claim in claims.items():
                 if key in checked:
                     continue
@@ -317,7 +398,7 @@ def grouped_outcomes(page, candidates, sources, reviewer, verdicts=None):
                 issues.extend({**issue, 'field': field} for issue in verdict)
                 receipts.update(keys)
             outcome = reviewed_fields(page, candidate, sources, response,
-                                      {'issues': issues, 'receipts': sorted(receipts)})
+                                      {'issues': issues, 'receipts': sorted(receipts)}, competition_editorial=editorial)
             yield candidate, outcome
             if outcome['status'] == 'approved':
                 return
@@ -390,7 +471,8 @@ def prefetch_verdicts(pairs, sources, reviewer, verdicts, guard, hold):
         except ModelError as exc:
             hold(page, exc)
             continue
-        for key, claim in _claims(page, candidate, sources, response)[1].items():
+        for key, claim in _claims(page, candidate, sources, response,
+                                  competition_editorial=verdicts.competition_editorial)[1].items():
             if key not in items and verdicts.get(key) is None:
                 items[key] = (page, claim)
     if not items:
@@ -518,6 +600,9 @@ def _publish(db, execution, context, page, value, sources, outcome, extra=None):
             raise ValueError('summary review candidate mismatch')
         value = outcome['selected']
     rows = validate(page, value, sources, published=True)
+    if (page in PUBLIC_CONTRACTS and (execution.read_checkpoint(EXECUTION_PROTOCOL, db=db) or {}).get('dated_claims')
+            and judgment_review.has_unanchored_time(rows + value.get('details', []))):
+        return False
     refs = list(dict.fromkeys(r for row in rows + value.get('details', []) for r in row['refs']))
     eids = sorted({sources[r]['evidence_version_id'] for r in refs})
     pid, key = execution.job['project_id'], PREFIX + page
@@ -619,7 +704,7 @@ def _default_targets(execution, internal):
     return tuple(PUBLIC_CONTRACTS) if sent else tuple(p for p in PUBLIC_CONTRACTS if p not in RETIRED_PAGES)
 
 
-def run(pipeline, execution, *, targets=None):
+def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=None):
     internal = execution.job.get('kind') == 'internal_page_summary'
     whole = not targets
     targets = tuple(targets) if targets else _default_targets(execution, internal)
@@ -638,18 +723,32 @@ def run(pipeline, execution, *, targets=None):
         with closing(execution.store._connect()) as db:
             sent = db.execute("SELECT 1 FROM studio_job_calls WHERE job_id=? AND kind='model' LIMIT 1",
                               (execution.job['id'],)).fetchone()
-        if not sent:
-            execution.checkpoint(EXECUTION_PROTOCOL, {'version': 1, 'binding': pipeline.model_binding()})
+        fresh = not sent and execution.read_checkpoint(page_drafting.MODE) is None
+        if fresh or shared_llm is not None:
+            binding = model_binding(shared_llm.config) if shared_llm is not None else pipeline.model_binding()
+            execution.checkpoint(EXECUTION_PROTOCOL, {'version': 1, 'binding': binding,
+                                                     'peer_scope': targets == ('competition',), 'dated_claims': True,
+                                                     **({'competition_editorial': 3} if fresh and not internal else {})})
     from project_watch.studio.review_source_traversal import freeze_scope
     freeze_scope(execution)
     protocol = execution.read_checkpoint(EXECUTION_PROTOCOL)
     modern = bool(protocol and protocol.get('version') == 1)
+    competition_editorial = (protocol or {}).get('competition_editorial', False)
+    contracts = CONTRACTS
+    if competition_editorial:
+        contracts = {**CONTRACTS, 'competition': CONTRACTS['competition'] + COMPETITION_EDITORIAL}
+        if competition_editorial >= 2:
+            contracts['competition'] += COMPETITION_FACT_FIRST
+        if competition_editorial >= 3:
+            contracts['competition'] += page_drafting.DIRECT_COMPETITION_IMPACT
+    system = SYSTEM + judgment_review.DATED_GUIDANCE if not internal and (protocol or {}).get('dated_claims') else SYSTEM
     mode_key = PROTOCOL + ':retain-candidates'
     if original is None:
         # Automatic peer refreshes use the same fact-first path as a whole reading.
         # Existing jobs keep their saved mode/targets and request identities.
         peer_refresh = execution.job.get('input_version', '').startswith('competition-summary:')
-        page_drafting.freeze(execution, targets, CONTRACTS, allowed=modern and (whole or peer_refresh) and not internal,
+        page_drafting.freeze(execution, targets, CONTRACTS,
+                             allowed=modern and (whole or peer_refresh or shared_context is not None) and not internal,
                              binding=protocol['binding'] if modern else None)
         execution.checkpoint(mode_key, True)
         execution.checkpoint(PROTOCOL + ':grouped', True)
@@ -664,18 +763,26 @@ def run(pipeline, execution, *, targets=None):
     if internal:
         context, sources = _internal_context(pipeline, execution)
     else:
-        snapshot = material_snapshot.capture(execution)
-        frozen = material_snapshot.read(execution.store, pid, snapshot['id'])
+        from project_watch.studio.shared_public_facts import page_pack
+
+        shared = page_pack(execution) if modern and (whole or shared_context is not None) else None
+        if shared_context is not None:
+            snapshot = frozen = shared_context
+        else:
+            scoped_ids = material_snapshot.peer_versions(execution.store, pid) if (protocol or {}).get('peer_scope') else None
+            snapshot = {'id': shared['snapshot']} if shared else material_snapshot.capture(execution, version_ids=scoped_ids)
+            frozen = material_snapshot.read(execution.store, pid, snapshot['id'])
         # References rebuild the identical selection from the frozen snapshot (16 MB bound).
         context = analyze_job.freeze_selection(
             execution, PROTOCOL + ':selection', PROTOCOL + ':selection-refs', frozen,
-            lambda: select_context(execution.store, pid, frozen, targets))
+            lambda: (analyze_job.select(execution.store, pid, frozen) if shared_context is not None else
+                     select_context(execution.store, pid, frozen, targets)))
         sources = section_analysis.numbered(context)
     if not sources:
         result = {'status': 'no_material', 'published': []}
         execution.checkpoint(result_key, result)
         return result
-    _, _, llm, _ = pipeline.tools(execution=execution)
+    llm = shared_llm or pipeline.tools(execution=execution)[2]
     project = pipeline.store.get_project(pid) or {}
     company = {k: project.get(k) for k in ('name', 'legal_name', 'industry')}
     def guard():
@@ -720,8 +827,9 @@ def run(pipeline, execution, *, targets=None):
         unchanged, pools = set(), {}
         if extracting:
             draft, unchanged, failed, pools, unread = page_drafting.draft(
-                execution, llm, company, sources, targets, CONTRACTS, SYSTEM, guard, validate=validate, prefix=PREFIX,
-                binding=protocol['binding'])
+                execution, llm, company, sources, targets, CONTRACTS, system, guard, validate=validate, prefix=PREFIX,
+                binding=protocol['binding'], writing_contracts=contracts, competition_fact_first=competition_editorial >= 2,
+                direct_impact=competition_editorial >= 3)
             if unread:
                 # Pages were written from part of the material; the rest is read next time.
                 draft_failure = {'stage': page_drafting.EXTRACT, 'code': 'material_unread', 'unread': unread}
@@ -752,7 +860,7 @@ def run(pipeline, execution, *, targets=None):
                     break  # Replay saved drafts only; never resend the held shared request.
                 guard()
                 try:
-                    saved = llm.json(SYSTEM, json.dumps(dict(company=company, page_contracts={t: CONTRACTS[t] for t in active},
+                    saved = llm.json(system, json.dumps(dict(company=company, page_contracts={t: contracts[t] for t in active},
                                     materials=batch, previous_draft=previous), ensure_ascii=False), repair_invalid=False)
                 except ModelError as exc:
                     if exc.code not in PAGE_FAILURES:
@@ -806,7 +914,8 @@ def run(pipeline, execution, *, targets=None):
                     outcome = execution.read_checkpoint(key)
                     if outcome is None:
                         try:
-                            outcome = evaluate(page, candidate, sources, reviewer)
+                            outcome = evaluate(page, candidate, sources, reviewer,
+                                               competition_editorial=competition_editorial)
                         except ModelError as exc:
                             hold(page, exc)
                             continue
@@ -839,13 +948,17 @@ def run(pipeline, execution, *, targets=None):
                     outcomes[page] = 'no_material'
                     continue
                 try:
-                    verified = []
+                    verified, verified_details = [], []
                     for candidate, outcome, reviewed in candidate_reviews(execution, context, page, candidates,
                                                                           sources, reviewer, protocol['binding'], guard,
                                                                           verdicts):
                         outcomes[page] = outcome['status']
                         # The newest candidate with verified details drives a repair (candidates come newest first).
-                        verified = verified or ((outcome.get('selected') or {}).get('details') or [])
+                        basis = (outcome.get('repair_basis') if competition_editorial and page == 'competition'
+                                 else (outcome.get('selected') or {}).get('details'))
+                        if not verified and basis and competition_editorial >= 2 and page == 'competition':
+                            verified_details = (outcome.get('selected') or {}).get('details', [])
+                        verified = verified or basis or []
                         guard()
                         accepted = publish(execution, context, page, candidate, sources, outcome,
                                            extra={'pool': pools[page]} if page in pools else None)
@@ -859,8 +972,11 @@ def run(pipeline, execution, *, targets=None):
                         # Every opening sentence failed but details passed: write the opening once
                         # from those details and review it again in full.
                         guard()
-                        repaired = page_drafting.repair(execution, llm, page, CONTRACTS[page], verified, sources,
-                                                        validate)
+                        extra = (dict(competition_company=company, retained_details=verified_details,
+                                      direct_impact=competition_editorial >= 3)
+                                 if competition_editorial >= 2 and page == 'competition' else {})
+                        repaired = page_drafting.repair(execution, llm, page, contracts[page], verified, sources,
+                                                        validate, **extra)
                         if repaired is not None:
                             for candidate, outcome, reviewed in candidate_reviews(
                                     execution, context, page, [repaired], sources, reviewer, protocol['binding'],
@@ -916,7 +1032,8 @@ def run(pipeline, execution, *, targets=None):
                 outcome = execution.read_checkpoint(key)
                 if outcome is None:
                     try:
-                        outcome = evaluate(page, candidate, sources, reviewer, legacy=not retain)
+                        outcome = evaluate(page, candidate, sources, reviewer, legacy=not retain,
+                                           competition_editorial=competition_editorial)
                     except ValueError:
                         outcome = {'status': 'rejected', 'reason': 'invalid_summary_or_review'}
                     except ModelError as exc:

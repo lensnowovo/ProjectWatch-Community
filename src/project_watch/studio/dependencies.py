@@ -287,11 +287,10 @@ class DependencyStore:
             return [dict(r) for r in db.execute("SELECT * FROM studio_rebuild_requests WHERE project_id=? "
                                                "ORDER BY artifact_key LIMIT 100", (project_id,))]
 
-    def withdraw(self, project_id: str, version_id: str, reason: str, *, actor: str) -> None:
+    def withdraw(self, project_id: str, version_id: str, reason: str, *, actor: str, db=None) -> None:
         if not reason.strip() or len(reason) > 500 or not actor or len(actor) > 100:
             raise ValueError("withdrawal requires bounded explicit reason and actor")
-        with closing(self.store._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        def write(db):
             row = db.execute("SELECT source_key,visibility FROM studio_evidence_versions WHERE project_id=? AND id=?",
                              (project_id, version_id)).fetchone()
             if row is None:
@@ -309,6 +308,13 @@ class DependencyStore:
             self._change(db, project_id, row["visibility"], "evidence_withdrawn", {
                 "evidence_version_id": version_id, "generation": generation,
             })
+
+        if db is not None:
+            write(db)
+        else:
+            with closing(self.store._connect()) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                write(connection)
 
     def record_read_failure(self, project_id: str, source_key: str, error_code: str, *, db=None) -> None:
         if not re.fullmatch(r"[a-z0-9_]{1,64}", error_code):
