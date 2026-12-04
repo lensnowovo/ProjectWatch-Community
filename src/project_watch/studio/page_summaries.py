@@ -163,7 +163,23 @@ def retain_candidates(previous, batch, sources, targets):
     return retained
 
 
-def reviewed_fields(page, value, sources, response, counter, *, competition_editorial=False):
+def _fact_fallback(selected, issues, orphans):
+    """No opening sentence passed: open with verified details instead of publishing nothing.
+
+    A live hybrid round rejected an overview whose two opening sentences overreached while four
+    details (a financing, a licensing deal, a platform launch) were each verified directly. Only
+    details that passed on their own and cite none of the failed sentences' sources are used.
+    """
+    if selected['sentences'] or not orphans:
+        return False
+    promoted = {field for field, _ in orphans}
+    selected['sentences'] = [verified for _, verified in orphans[:2]]
+    selected['details'] = [verified for _, verified in orphans[2:]] + selected['details']
+    issues[:] = [i for i in issues if not (i.get('code') == 'missing_context' and i.get('field') in promoted)]
+    return True
+
+
+def reviewed_fields(page, value, sources, response, counter, *, competition_editorial=False, fact_fallback=False):
     """Select exact reviewed text only. Keep original field paths in the receipt."""
     rows = validate(page, value, sources)
     details = value.get('details', [])
@@ -179,7 +195,7 @@ def reviewed_fields(page, value, sources, response, counter, *, competition_edit
     selected = {'status': 'ready', 'sentences': [], 'details': []}
     editorial = competition_editorial and page == 'competition'
     fact_first = editorial and competition_editorial >= 2
-    lead, repair_basis = False, []
+    lead, repair_basis, orphans = False, [], []
     removed = set()  # sources cited by opening sentences that were not selected
     for field, row in fields.items():
         check = checks[field]
@@ -204,6 +220,9 @@ def reviewed_fields(page, value, sources, response, counter, *, competition_edit
             issues.append({'field': field, 'code': 'missing_context'})
             if group == 'sentences':
                 removed.update(row['refs'])
+            elif (fact_fallback and not editorial and check.get('inference') == 'direct'
+                  and not removed.intersection(row['refs'])):
+                orphans.append((field, dict(text=row['text'], refs=refs)))
             continue
         verified = dict(text=row['text'], refs=refs)
         if editorial and group == 'sentences':
@@ -229,8 +248,10 @@ def reviewed_fields(page, value, sources, response, counter, *, competition_edit
         if fact_first and group == 'details' and any(item['text'] == verified['text'] for item in selected['details']):
             continue
         selected[group].append(verified)
+    fallback = fact_fallback and not editorial and _fact_fallback(selected, issues, orphans)
     approved = lead if editorial else bool(selected['sentences'])
     return dict(status='approved' if approved else 'rejected', issues=issues,
+                **({'fact_fallback': True} if fallback else {}),
                 review=response, counter=counter, selected=selected, candidate_digest=digest(value),
                 **({'repair_basis': repair_basis} if editorial and not approved else {}))
 
@@ -305,10 +326,10 @@ def _support(page, candidate, reviewer, payload, *, legacy=False, competition_ed
     return reviewer(instruction, payload)
 
 
-def _claims(page, candidate, sources, response, *, competition_editorial=False):
+def _claims(page, candidate, sources, response, *, competition_editorial=False, fact_fallback=False):
     """The assertions of a supported candidate that need a counterevidence verdict, by field."""
     provisional = reviewed_fields(page, candidate, sources, response, {'issues': []},
-                                  competition_editorial=competition_editorial)
+                                  competition_editorial=competition_editorial, fact_fallback=fact_fallback)
     bindings, claims = {}, {}
     if provisional['status'] == 'approved' or provisional.get('repair_basis'):
         # If the counter pass later vetoes the lead, an otherwise supported
@@ -347,6 +368,7 @@ class ClaimVerdicts:
         protocol = execution.read_checkpoint(EXECUTION_PROTOCOL) or {}
         self.competition_editorial = protocol.get('competition_editorial', False)
         self.brief_progress = protocol.get('brief_progress', False)
+        self.fact_fallback = bool(protocol.get('fact_fallback'))
 
     def support(self, page, candidate, reviewer, payload):
         key = digest([page, candidate])
@@ -372,6 +394,7 @@ def grouped_outcomes(page, candidates, sources, reviewer, verdicts=None):
     evidence = {ref: {k: v for k, v in source.items() if k != 'text'} for ref, source in sources.items()}
     checked = {}
     editorial = verdicts is not None and verdicts.competition_editorial
+    fallback = verdicts is not None and verdicts.fact_fallback
     start, stop = 0, 1
     while start < len(candidates):
         wave = []
@@ -384,7 +407,8 @@ def grouped_outcomes(page, candidates, sources, reviewer, verdicts=None):
             payload = review_payload(page, candidate, rows, sources)
             response = (verdicts.support(page, candidate, reviewer, payload) if verdicts is not None
                         else reviewer(review_instruction(page), payload))
-            bindings, claims = _claims(page, candidate, sources, response, competition_editorial=editorial)
+            bindings, claims = _claims(page, candidate, sources, response, competition_editorial=editorial,
+                                       fact_fallback=fallback)
             for key, claim in claims.items():
                 if key in checked:
                     continue
@@ -407,7 +431,8 @@ def grouped_outcomes(page, candidates, sources, reviewer, verdicts=None):
                 issues.extend({**issue, 'field': field} for issue in verdict)
                 receipts.update(keys)
             outcome = reviewed_fields(page, candidate, sources, response,
-                                      {'issues': issues, 'receipts': sorted(receipts)}, competition_editorial=editorial)
+                                      {'issues': issues, 'receipts': sorted(receipts)}, competition_editorial=editorial,
+                                      fact_fallback=fallback)
             yield candidate, outcome
             if outcome['status'] == 'approved':
                 return
@@ -481,7 +506,8 @@ def prefetch_verdicts(pairs, sources, reviewer, verdicts, guard, hold):
             hold(page, exc)
             continue
         for key, claim in _claims(page, candidate, sources, response,
-                                  competition_editorial=verdicts.competition_editorial)[1].items():
+                                  competition_editorial=verdicts.competition_editorial,
+                                  fact_fallback=verdicts.fact_fallback)[1].items():
             if key not in items and verdicts.get(key) is None:
                 items[key] = (page, claim)
     if not items:
@@ -761,7 +787,10 @@ def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=No
                                                      'peer_scope': targets == ('competition',), 'dated_claims': True,
                                                      **({'competition_editorial': 3} if fresh and not internal else {}),
                                                      **({'company_reading': True} if company_reading else {}),
-                                                     **({'brief_progress': brief_progress} if brief_progress else {})})
+                                                     **({'brief_progress': brief_progress} if brief_progress else {}),
+                                                     # From 2026-12-04: verified details open a page whose
+                                                     # opening sentences all failed review.
+                                                     'fact_fallback': True})
     from project_watch.studio.review_source_traversal import freeze_scope
     freeze_scope(execution)
     protocol = execution.read_checkpoint(EXECUTION_PROTOCOL)
