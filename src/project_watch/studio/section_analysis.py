@@ -76,6 +76,13 @@ STRUCTURAL = frozenset({'peer'})
 WINDOWS = frozenset({'competition_window'})
 # General industry outline (chain.outline): stated as AI industry knowledge, never quote-checked.
 OUTLINE = 'outline'
+# A one-line label naming the section's subject (technology.route): unsupported, it is left out and
+# the section stands on its verified points. A live round lost a whole technology judgment, with its
+# verified papers and trial items, because "AI-driven small molecule and cyclic peptide design" had
+# no verbatim source.
+DROPPABLE = frozenset({'route'})
+# Review protocol from which DROPPABLE applies; jobs frozen earlier keep blocking on the route.
+DROPPABLE_VERSION = 9
 
 
 def _reviewed(path: str) -> bool:
@@ -103,9 +110,15 @@ def _inherent(conflict):
     return len({p.split('.')[0] for p in paths}) == 1 and lists == {'for', 'against'}
 
 
-def trim(part, issues, *, keep_blocked=False):
-    """Drop the list items an issue names; any issue on the summary or route blocks the section."""
-    drop, windows, blocking = set(), set(), []
+def _droppable(path):
+    parts = path.split('.')
+    return len(parts) == 2 and parts[1] in DROPPABLE
+
+
+def trim(part, issues, *, keep_blocked=False, drop_labels=False):
+    """Drop the list items an issue names, and an unsupported route label; any issue on the summary
+    blocks the section."""
+    drop, windows, labels, blocking = set(), set(), set(), []
     for issue in issues:
         paths = issue.get('fields') or [issue.get('field')] if isinstance(issue, dict) else [None]
         for path in paths:
@@ -116,6 +129,9 @@ def trim(part, issues, *, keep_blocked=False):
             elif _window(path):
                 # Losing the basis loses the number with it; the section stands on its evidence.
                 windows.add(_window(path))
+            elif drop_labels and _droppable(path) and isinstance(issue, dict) and issue.get('code') == 'evidence_insufficient':
+                # Unsupported only; a contradicted route still blocks the section.
+                labels.add(path.split('.')[1])
             elif _reviewed(path):
                 blocking.append(issue)
     if blocking and not keep_blocked:
@@ -130,6 +146,10 @@ def trim(part, issues, *, keep_blocked=False):
         basis = (trimmed.pop(key, None) or {}).get('basis')
         if basis:
             dropped.append(basis)
+    for key in labels:
+        if trimmed.get(key):
+            dropped.append(trimmed[key])
+            trimmed[key] = ''
     if dropped:
         trimmed['confidence'] = 'low'
     return trimmed, dropped, blocking
@@ -379,7 +399,7 @@ def evaluate(execution, raw, sources, reviewer, guard, retained=None):
                 execution.checkpoint_chunked(unit_key, dict(outcome=outcomes[name], raw=None))
             continue
         kept, held = _hold_summary(name, issues, withhold)
-        trimmed, dropped, blocking = trim(part, kept)
+        trimmed, dropped, blocking = trim(part, kept, drop_labels=frozen_version >= DROPPABLE_VERSION)
         if trimmed is not None and not _refs(trimmed, sources):
             trimmed, blocking = None, [dict(code='section_without_supported_items', field=name)]
         outcomes[name] = dict(status='approved' if trimmed is not None else 'rejected', issues=issues,
@@ -392,7 +412,7 @@ def evaluate(execution, raw, sources, reviewer, guard, retained=None):
             outcomes[name]['position_proofs'] = position_proofs
         _withhold(trimmed, outcomes[name], held)
         if trimmed is None:
-            basis, removed, _ = trim(part, issues, keep_blocked=True)
+            basis, removed, _ = trim(part, issues, keep_blocked=True, drop_labels=frozen_version >= DROPPABLE_VERSION)
             outcomes[name].update(repair_basis=basis, dropped=removed)
         if trimmed is not None:
             valid[name] = raw[name] = trimmed
@@ -426,14 +446,14 @@ def evaluate(execution, raw, sources, reviewer, guard, retained=None):
             found = [issue for issue in counter['issues'] if issue['field'].split('.')[0] == name]
             candidate = valid[name]
             kept, held = _hold_summary(name, found, withhold)
-            trimmed, dropped, blocking = trim(candidate, kept)
+            trimmed, dropped, blocking = trim(candidate, kept, drop_labels=frozen_version >= DROPPABLE_VERSION)
             outcome = outcomes[name]
             outcome['issues'] = outcome['issues'] + found
             outcome['review_receipts'] = outcome['review_receipts'] + list(counter['receipts'])
             outcome['dropped'] = outcome['dropped'] + dropped
             if trimmed is None or not _refs(trimmed, sources):
                 outcome.update(status='rejected', blocking=blocking or [dict(code='section_without_supported_items', field=name)])
-                basis, _, _ = trim(candidate, found, keep_blocked=True)
+                basis, _, _ = trim(candidate, found, keep_blocked=True, drop_labels=frozen_version >= DROPPABLE_VERSION)
                 outcome['repair_basis'] = basis
                 del valid[name]
             else:
@@ -476,10 +496,10 @@ def evaluate(execution, raw, sources, reviewer, guard, retained=None):
             if not mine:
                 continue
             kept, held = _hold_summary(name, mine, withhold)
-            trimmed, dropped, blocking = trim(valid[name], kept)
+            trimmed, dropped, blocking = trim(valid[name], kept, drop_labels=frozen_version >= DROPPABLE_VERSION)
             if trimmed is None or not _refs(trimmed, sources):
                 outcomes[name].update(status='rejected', issues=outcomes[name]['issues'] + mine, blocking=blocking or mine)
-                basis, removed, _ = trim(valid[name], mine, keep_blocked=True)
+                basis, removed, _ = trim(valid[name], mine, keep_blocked=True, drop_labels=frozen_version >= DROPPABLE_VERSION)
                 outcomes[name].update(repair_basis=basis, dropped=outcomes[name]['dropped'] + removed)
                 continue
             _withhold(trimmed, outcomes[name], held)

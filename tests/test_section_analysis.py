@@ -554,7 +554,7 @@ def test_only_fresh_analysis_opts_into_new_review(host):
     from project_watch.studio import analyze_job
     research, _, _ = host
     analyze_job.freeze_review_protocol(research.execution, None, fresh=True)
-    assert analyze_job._review_version(research.execution) == 8
+    assert analyze_job._review_version(research.execution) == 9
     protocol = research.execution.read_checkpoint(analyze_job.REVIEW_PROTOCOL)
     assert protocol['position_company']['name'] == research.store.get_project(research.project_id)['name']
 

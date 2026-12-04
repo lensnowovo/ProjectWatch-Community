@@ -208,3 +208,26 @@ def test_a_retry_after_a_withholding_sibling_withholds_too(host):
     retry = JobExecution(store, job(store, pid, 'redo:b4'))
     analyze_job.freeze_summary_policy(retry, 'b4', fresh=True)
     assert retry.read_checkpoint(section_analysis.SUMMARY_POLICY) == {'withhold': True}
+
+
+def test_from_protocol_9_an_unsupported_route_is_left_out_and_the_section_publishes(host):
+    research, _, _ = host
+    withholding(research, version=9)
+    raw = dict(technology=dict(route='合成路线', maturity='early', consensus='unclear', confidence='low',
+                               summary='合成材料仍在招募阶段。', academic=[], risks=[],
+                               industry=[dict(text='合成材料记录招募状态。', refs=['S1'])]))
+    result, view = apply(host, raw, judging({'technology.summary', 'technology.route'}))
+    assert result['published'] == ['technology']
+    section = view['analysis']['technology']
+    assert section['route'] == '' and section['summary'] == ''
+    assert [p['text'] for p in section['industry']] == ['合成材料记录招募状态。']
+
+
+def test_before_protocol_9_the_route_still_blocks(host):
+    research, _, _ = host
+    withholding(research, version=8)
+    raw = dict(technology=dict(route='合成路线', maturity='early', consensus='unclear', confidence='low',
+                               summary='合成材料仍在招募阶段。', academic=[], risks=[],
+                               industry=[dict(text='合成材料记录招募状态。', refs=['S1'])]))
+    result, _ = apply(host, raw, judging({'technology.summary', 'technology.route'}))
+    assert result['published'] == []

@@ -770,7 +770,7 @@ def freeze_review_protocol(execution, batch, *, fresh):
     if execution.read_checkpoint(REVIEW_PROTOCOL) is not None:
         return
     from project_watch.studio.execution import JobExecution
-    version = 8 if fresh else 1
+    version = 9 if fresh else 1  # 9: an unsupported technology route is dropped, not blocking
     with closing(execution.store._connect()) as db:
         if db.execute('SELECT 1 FROM studio_job_calls WHERE job_id=? LIMIT 1', (execution.job['id'],)).fetchone():
             version = 1
