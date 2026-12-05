@@ -963,6 +963,7 @@ export const api = {
   digest: (days: number) => request<Digest>("GET", `/api/studio/digest?days=${days}`),
   pushDigest: (days: number) => request<{ ok: boolean; message: string }>("POST", `/api/studio/digest/push?days=${days}`),
   testNotify: () => request<{ ok: boolean; message: string }>("POST", "/api/studio/notify/test"),
+  portfolioUsage: (days = 30) => request<PortfolioUsage>("GET", `/api/studio/portfolio/usage?days=${days}`),
   usage: () => request<{ days: { day: string; calls: number }[]; total: { calls: number; input_tokens: number; output_tokens: number;
     known_calls: number; unknown_calls: number; legacy_calls: number;
     input_known_calls: number; output_known_calls: number; cache_read_tokens: number; cache_creation_tokens: number } }>(
@@ -1133,3 +1134,16 @@ export interface EarlyWarning {
   unforeseen?: { text: string; items: string[]; sources?: WarningSource[] }[];
   explore?: { query: string; reason: string }[];
 }
+
+export type PortfolioUsageRow = {
+  id: string; name: string; industry: string; mode: "agent" | "api"; auto: boolean; interval_hours: number | null;
+  running: boolean; last_at: string | null; last_status: string | null; next_at: string | null; new_events: number;
+  codex: { runs: number; input_tokens: number; output_tokens: number; unknown_runs: number };
+  model: { calls: number; input_tokens: number; output_tokens: number; unknown_calls: number };
+};
+export type PortfolioUsage = {
+  days: number; projects: PortfolioUsageRow[];
+  total: { weekly_rounds: number; codex_runs: number; codex_input_tokens: number; codex_output_tokens: number;
+    codex_unknown_runs: number; model_calls: number; model_input_tokens: number; model_output_tokens: number;
+    model_unknown_calls: number; unassigned_model_calls: number; new_events: number };
+};

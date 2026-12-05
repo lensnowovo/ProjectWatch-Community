@@ -1,0 +1,27 @@
+.pu-stats { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px 36px; margin: 4px 0 20px; }
+.pu-stats .stat { font-size: 24px; }
+.pu-info {
+  align-self: center; width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--line);
+  background: none; color: var(--muted); font: italic 600 12px/1 var(--serif, Georgia, serif); cursor: help;
+}
+.pu-info:hover, .pu-info:focus-visible { color: var(--ink); border-color: var(--ink); }
+.pu-table { font-size: 13px; width: 100%; }
+.pu-table td { vertical-align: top; padding: 12px; }
+.pu { container-type: inline-size; }
+.pu-table th { white-space: nowrap; letter-spacing: normal; }
+.pu-table td:first-child { min-width: 9em; }
+.pu-table td:first-child .cell-title { overflow-wrap: anywhere; }
+.pu-table td.num { white-space: nowrap; }
+@container (max-width: 760px) {
+  .pu-table th small { display: none; }
+  .pu-table th:nth-child(4), .pu-table td:nth-child(4) { display: none; }
+}
+@container (max-width: 520px) {
+  .pu-table th:nth-child(2), .pu-table td:nth-child(2) { display: none; }
+}
+@media (max-width: 560px) {
+  .pu-stats { gap: 12px 24px; }
+  .pu-stats .stat { font-size: 20px; }
+}
+.pu-table a.cell-title { display: block; color: inherit; text-decoration: none; }
+.pu-table a.cell-title:hover, .pu-table a.cell-title:focus-visible { text-decoration: underline; }
