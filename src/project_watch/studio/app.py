@@ -574,6 +574,12 @@ def attach_studio(app: FastAPI, *, data_dir: Path, start_worker: bool) -> None:
                     "known_calls", "unknown_calls", "legacy_calls", "input_known_calls", "output_known_calls",
                     "cache_read_tokens", "cache_creation_tokens")}}
 
+    @app.get("/api/studio/portfolio/usage")
+    def portfolio_usage(days: int = 30):
+        from project_watch.studio.portfolio_usage import overview
+
+        return overview(store, agent_runner, pipeline.monitor, settings_store.load().refresh_hours, days)
+
     @app.get('/api/studio/projects/{project_id}/usage')
     def project_usage(project_id: str, limit: int = 30):
         from project_watch.studio.usage import jobs

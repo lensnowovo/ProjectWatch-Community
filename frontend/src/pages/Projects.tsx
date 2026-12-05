@@ -11,13 +11,15 @@ import { periodLabel } from "../metrics";
 import { Seg } from "../widgets";
 import PageHeader from "../PageHeader";
 import { RemoveProjectDialog } from '../RemoveProjectDialog';
+import PortfolioUsage from "../PortfolioUsage";
 
 type SortKey = "recent" | "major" | "unread" | "revenue" | "growth" | "runway" | "name" | "signals";
-type View = "cards" | "table";
+type View = "cards" | "table" | "usage";
 
 function readView(): View {
   try {
-    return localStorage.getItem("pw-projects-view") === "cards" ? "cards" : "table";
+    const saved = localStorage.getItem("pw-projects-view");
+    return saved === "cards" || saved === "usage" ? saved : "table";
   } catch {
     return "table";
   }
@@ -98,7 +100,7 @@ export default function ProjectsPage({ onChanged }: { onChanged?: () => void }) 
         {view === "cards" && <Seg id="sort" value={sort} onChange={setSort} options={[
           { value: "recent", label: "最近动态" }, { value: "signals", label: "待处理" }, { value: "major", label: "重大事件" }, { value: "name", label: "名称" }]} />}
         <span className="spacer" />
-        <Seg id="view" value={view} onChange={setView} options={[{ value: "cards", label: "卡片" }, { value: "table", label: "表格" }]} />
+        <Seg id="view" value={view} onChange={setView} options={[{ value: "cards", label: "卡片" }, { value: "table", label: "表格" }, { value: "usage", label: "监控与用量" }]} />
       </div>
       <ErrorNote error={error} />
       {loading && !data && <Skeleton lines={6} />}
@@ -188,6 +190,7 @@ export default function ProjectsPage({ onChanged }: { onChanged?: () => void }) 
           </table>
         </div>
       )}
+      {view === "usage" && data && data.length > 0 && <PortfolioUsage query={query} />}
       <RemovedProjects revision={removedRevision} onRestored={changed} />
     </Page>
   );
