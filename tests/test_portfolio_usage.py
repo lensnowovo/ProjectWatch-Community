@@ -77,3 +77,48 @@ def test_removed_projects_and_unassigned_calls(tmp_path):
     assert view['total']['model_input_tokens'] == 5 and view['total']['unassigned_model_calls'] == 1
     # A removed project's rounds were still spent.
     assert view['total']['codex_runs'] == 2 and view['total']['codex_input_tokens'] == 2_000_000
+
+
+def test_paused_or_unconsented_pipeline_project_is_not_scheduled(tmp_path):
+    app, pipeline, _calls = configured(tmp_path, reply())
+    store = app.state.studio_store
+    paused = pipeline.repository.create_project('Synthetic Paused').id
+    store.upsert_project(paused, {}, consent=True)
+    unconsented = pipeline.repository.create_project('Synthetic Draft').id
+    store.upsert_project(unconsented, {}, consent=False)
+    with closing(store._connect()) as db, db:
+        db.execute("UPDATE studio_projects SET status='paused', last_external_at=? WHERE project_id=?",
+                   (ago(days=3), paused))
+    view = TestClient(app).get('/api/studio/portfolio/usage').json()
+    for row in view['projects']:
+        assert not row['auto'] and row['next_at'] is None and row['interval_hours'] is None
+    assert view['total']['weekly_rounds'] == 0
+
+
+def test_only_a_monitoring_round_counts_as_running(tmp_path):
+    app, pipeline, _calls = configured(tmp_path, reply())
+    store = app.state.studio_store
+    pid = pipeline.repository.create_project('Synthetic Busy').id
+    store.upsert_project(pid, {}, consent=True)
+    store.enqueue(pid, 'internal')
+    row = TestClient(app).get('/api/studio/portfolio/usage').json()['projects'][0]
+    assert not row['running']
+    store.enqueue(pid, 'collect')
+    row = TestClient(app).get('/api/studio/portfolio/usage').json()['projects'][0]
+    assert row['running']
+
+
+def test_codex_rounds_that_spent_nothing_are_not_counted(tmp_path):
+    app, _pipeline, _calls = configured(tmp_path, reply())
+    pid = agent_project(app)
+    store = app.state.studio_store
+    with closing(store._connect()) as db, db:
+        for run_id, status in [('r-early', 'failed'), ('r-now', 'running')]:
+            db.execute('INSERT INTO studio_agent_runs (id,project_id,connection_id,trigger,status,created_at) '
+                       'VALUES (?,?,?,?,?,?)', (run_id, pid, 'c', 'manual', status, ago(hours=1)))
+        db.execute("INSERT INTO studio_direct_model_calls (id,provider,status,created_at) VALUES ('d2','p','unknown',?)",
+                   (ago(hours=1),))
+    view = TestClient(app).get('/api/studio/portfolio/usage').json()
+    assert view['projects'][0]['codex']['runs'] == 2  # the two from agent_project inside the window
+    assert view['projects'][0]['running']
+    assert view['total']['model_unknown_calls'] == 1

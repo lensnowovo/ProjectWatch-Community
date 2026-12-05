@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { api, type PortfolioUsageRow } from "./api";
 import { ChartHint } from "./chartHint";
 import { Skeleton } from "./frame";
@@ -48,11 +48,14 @@ export default function PortfolioUsage({ query }: { query: string }) {
   if (loading && !data) return <Skeleton lines={6} />;
   if (!data) return null;
   const t = data.total;
-  const th = (k: Sort, label: React.ReactNode, num = true) => (
-    <th className={`${num ? "num" : ""} sortable ${sort === k ? "sorted" : ""}`} aria-sort={sort === k ? "descending" : "none"}>
-      <button type="button" onClick={() => setSort(k)}>{label}{sort === k && <span aria-hidden> ↓</span>}</button>
-    </th>
-  );
+  const th = (k: Sort, label: React.ReactNode, num = true) => {
+    const up = k === "name";  // names A→Z; numbers largest first
+    return (
+      <th className={`${num ? "num" : ""} sortable ${sort === k ? "sorted" : ""}`} aria-sort={sort === k ? (up ? "ascending" : "descending") : "none"}>
+        <button type="button" onClick={() => setSort(k)}>{label}{sort === k && <span aria-hidden> {up ? "↑" : "↓"}</span>}</button>
+      </th>
+    );
+  };
   return (
     <section className="pu" aria-label="监控与用量">
       <div className="pu-stats">
@@ -85,7 +88,7 @@ export default function PortfolioUsage({ query }: { query: string }) {
             <tbody>
               {rows.map((r) => (
                 <tr key={r.id} onClick={() => navigate(`/projects/${r.id}`)}>
-                  <td><div className="cell-title">{r.name}</div>{r.industry && <div className="muted small">{r.industry}</div>}</td>
+                  <td><Link to={`/projects/${r.id}`} className="cell-title" onClick={(e) => e.stopPropagation()}>{r.name}</Link>{r.industry && <div className="muted small">{r.industry}</div>}</td>
                   <td>{r.mode === "agent" ? "Codex" : "内置流程"}<div className="muted small">{r.auto ? interval(r.interval_hours) : "自动更新已关闭"}</div></td>
                   <td>{r.last_at ? relTime(r.last_at) : <span className="muted">尚未运行</span>}
                     {r.last_status && r.last_status !== "done" && <span className="text-warn small"> · {r.last_status === "failed" ? "失败" : "结果未确认"}</span>}

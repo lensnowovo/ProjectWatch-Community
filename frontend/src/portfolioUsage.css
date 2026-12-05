@@ -23,3 +23,5 @@
   .pu-stats { gap: 12px 24px; }
   .pu-stats .stat { font-size: 20px; }
 }
+.pu-table a.cell-title { display: block; color: inherit; text-decoration: none; }
+.pu-table a.cell-title:hover, .pu-table a.cell-title:focus-visible { text-decoration: underline; }
