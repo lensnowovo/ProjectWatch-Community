@@ -13,6 +13,7 @@ from project_watch.studio.store import digest, now
 PREFIX = 'agent-analysis:'
 INPUT = 'agent-analysis-input-v1'
 PEER_PROTOCOL = 5
+EARLIER_LIMIT = 60  # most recent earlier excerpts carried into a later round's analysis
 PEER_PROTOCOLS = (1, 2, 3, 4, PEER_PROTOCOL)
 PAGES = {
     'company': ('brief', 'overview', 'external'),
@@ -157,6 +158,27 @@ def schedule(store, db, run_id, receipts, binding):
         return None
     pages, sections = targets(categories)
     scoped_peer = pages == ['competition'] and sections == ['position']
+    # A rewritten page covers the company so far, not only this round: earlier rounds'
+    # admitted excerpts stay in scope while they are current and permitted.
+    earlier = set()
+    for (data,) in db.execute('SELECT c.data FROM studio_job_checkpoints c JOIN studio_jobs j ON j.id=c.job_id '
+                              'WHERE j.project_id=? AND c.stage=?', (pid, INPUT)):
+        earlier.update(json.loads(data).get('evidence', ()))
+    if scoped_peer:
+        earlier &= material_snapshot.peer_versions(store, pid)
+    carried = []
+    for eid in sorted(earlier - evidence):
+        row = db.execute('SELECT v.seq FROM studio_evidence_heads h JOIN studio_evidence_versions v '
+                         'ON v.id=h.evidence_version_id WHERE h.project_id=? AND h.evidence_version_id=?',
+                         (pid, eid)).fetchone()
+        if row:
+            try:
+                material_snapshot._permitted(db, pid, eid)
+            except material_snapshot.NotPermitted:
+                continue
+            carried.append((row[0], eid))
+    # Bounded so a weekly round's analysis cost stays flat as history grows.
+    evidence.update(eid for _, eid in sorted(carried, reverse=True)[:EARLIER_LIMIT])
     job = store.enqueue(pid, 'analyze', input_version=PREFIX + run_id, db=db, once_per_input=True)
     if job.get('input_version') != PREFIX + run_id:
         return None
