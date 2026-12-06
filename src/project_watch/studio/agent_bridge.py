@@ -15,6 +15,27 @@ from project_watch.studio.agent_result_contracts import MonitoringResults
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
+CONFLICT_REASONS = {
+    'idempotency key already used with another payload':
+        'idempotency key already used with another payload; use a new idempotency_key for new content',
+    'project configuration changed; read current version': 'project configuration changed; read current version',
+    'project configuration has changed; read latest version': 'project configuration changed; read current version',
+    'project changed; read latest version': 'project configuration changed; read current version',
+    'monitoring scope changed; read latest scope': 'monitoring scope changed; read latest scope',
+    'object version changed; read latest object': 'object version changed; read latest object',
+    'assessment inputs changed; reassess current facts': 'assessment inputs changed; reassess current facts',
+    'assessment inputs changed before save': 'assessment inputs changed; reassess current facts',
+}
+
+
+def _conflict_reason(raw):
+    try:
+        detail = json.loads(raw).get('detail')
+    except (ValueError, UnicodeError, AttributeError):
+        return None
+    return CONFLICT_REASONS.get(detail) if isinstance(detail, str) else None
+
+
 class AgentClientError(ValueError):
     def __init__(self, message, *, http_status=None):
         super().__init__(message)
@@ -68,8 +89,11 @@ class AgentClient:
         except (OSError, TimeoutError) as exc:
             raise AgentClientError("Studio instance unavailable; no request was retried") from exc
         if code >= 300:
-            # Status only: do not echo an arbitrary remote body/secret into logs.
-            raise AgentClientError(f"Studio returned HTTP {code}; read current state or check project grant",
+            # Status only: do not echo an arbitrary remote body/secret into logs. A conflict
+            # names its reason only when it is one of Studio's own fixed messages.
+            reason = _conflict_reason(raw) if code == 409 else None
+            raise AgentClientError(f"Studio returned HTTP {code}: {reason}" if reason else
+                                   f"Studio returned HTTP {code}; read current state or check project grant",
                                    http_status=code)
         try:
             result = json.loads(raw)
