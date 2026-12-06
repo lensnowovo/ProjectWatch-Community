@@ -375,3 +375,110 @@ def test_conflict_naming_one_field_twice_flags_that_field_only():
     from project_watch.studio import judgment_review
     issues = judgment_review.validate_consistency(result, data)
     assert issues and {tuple(i['fields']) for i in issues} == {('position.for.1.text',)}
+
+
+def merged_detail(refs):
+    data = payload()
+    data['analysis'] = {'brief': {'details': [{'text': 'synthetic merged detail', 'refs': refs}]}}
+    data['fields'] = {'brief.details.0.text': 'synthetic merged detail'}
+    return data
+
+
+@pytest.mark.parametrize('joint', ['supported', 'insufficient', 'unknown'])
+def test_a_detail_whose_own_sources_fell_in_different_batches_is_checked_with_them_together(joint):
+    sent = []
+    def model(system, user, **kwargs):
+        body = json.loads(user)
+        sent.append(set(body['evidence']))
+        if set(body['evidence']) == {'S0', 'S23'}:
+            if joint == 'unknown':
+                raise ModelError('synthetic lost joint check', code='request_outcome_unknown')
+            return answer(body, joint)
+        return answer(body, 'insufficient')  # no batch holds both cited sources
+    data = merged_detail(['S0', 'S23'])
+    plan = [set(b['evidence']) for b in r.batches('system', data)]
+    assert not any({'S0', 'S23'} <= b for b in plan)
+    result = r.run(Journal(), SimpleNamespace(json=model), 'system', data, lambda: None)
+    assert sent[:-1] == plan and sent[-1] == {'S0', 'S23'}
+    assert result['checks'][0]['status'] == ('supported' if joint == 'supported' else 'insufficient')
+
+
+@pytest.mark.parametrize('refs', [['S0', 'S1'], ['S0'], []])
+def test_a_detail_whose_sources_shared_a_batch_or_cites_one_source_is_not_rechecked(refs):
+    sent = []
+    def model(system, user, **kwargs):
+        body = json.loads(user)
+        sent.append(set(body['evidence']))
+        return answer(body, 'insufficient')
+    data = merged_detail(refs)
+    result = r.run(Journal(), SimpleNamespace(json=model), 'system', data, lambda: None)
+    assert result['checks'][0]['status'] == 'insufficient'
+    assert len(sent) == len(list(r.batches('system', data)))
+
+
+def test_a_contradicted_merged_detail_is_not_rechecked():
+    sent = []
+    def model(system, user, **kwargs):
+        body = json.loads(user)
+        sent.append(set(body['evidence']))
+        return answer(body, 'contradicted' if 'S23' in body['evidence'] else 'insufficient')
+    data = merged_detail(['S0', 'S23'])
+    result = r.run(Journal(), SimpleNamespace(json=model), 'system', data, lambda: None)
+    assert result['checks'][0]['status'] == 'contradicted'
+    assert len(sent) == len(list(r.batches('system', data)))
+
+
+def test_field_refs_reads_page_paths_and_flat_claims():
+    data = {'analysis': {'brief': {'sentences': [{'text': 'a', 'refs': ['S1', 'S2']}]},
+                         'claim.0': {'text': 'b', 'refs': ['S3']}}}
+    assert r.field_refs(data, 'brief.sentences.0.summary') == {'S1', 'S2'}
+    assert r.field_refs(data, 'claim.0') == {'S3'}
+    assert r.field_refs(data, 'brief.sentences.5.summary') == set()
+    assert r.field_refs({}, 'brief.details.0.text') == set()
+    peer = {'analysis': {'position': {'summary': {'text': 'c', 'refs': ['S4', 'S5']}}}}
+    assert r.field_refs(peer, 'position.summary') == {'S4', 'S5'}
+
+
+def test_a_resumed_review_replays_the_joint_check_without_sending():
+    journal, sent = Journal(), []
+    def model(system, user, **kwargs):
+        body = json.loads(user)
+        sent.append(set(body['evidence']))
+        return answer(body, 'supported' if set(body['evidence']) == {'S0', 'S23'} else 'insufficient')
+    data = merged_detail(['S0', 'S23'])
+    first = r.run(journal, SimpleNamespace(json=model), 'system', data, lambda: None)
+    count = len(sent)
+    assert r.run(journal, SimpleNamespace(json=model), 'system', data, lambda: None) == first
+    assert len(sent) == count and first['checks'][0]['status'] == 'supported'
+
+
+def test_a_paused_project_stops_the_cited_sources_check():
+    def model(system, user, **kwargs):
+        body = json.loads(user)
+        if set(body['evidence']) == {'S0', 'S23'}:
+            raise ModelError('paused', code='project_paused')
+        return answer(body, 'insufficient')
+    with pytest.raises(ModelError, match='paused'):
+        r.run(Journal(), SimpleNamespace(json=model), 'system', merged_detail(['S0', 'S23']), lambda: None)
+
+
+def test_cited_sources_checks_are_bounded_and_need_one_request():
+    sent = []
+    def model(system, user, **kwargs):
+        body = json.loads(user)
+        sent.append(set(body['evidence']))
+        return answer(body, 'insufficient')
+    data = payload()
+    details = [{'text': f'merged {i}', 'refs': ['S0', f'S{23 - i}']} for i in range(6)]
+    data['analysis'] = {'brief': {'details': details}}
+    data['fields'] = {f'brief.details.{i}.text': d['text'] for i, d in enumerate(details)}
+    planned = len(list(r.batches('system', data)))
+    r.run(Journal(), SimpleNamespace(json=model), 'system', data, lambda: None)
+    assert len(sent) == planned + r.MAX_CITED_GROUPS
+
+    sent.clear()
+    huge = merged_detail(['S0', 'S1'])
+    huge['evidence']['S0']['context'] = 'BIG。' * (r.MAX_REQUEST_CHARS // 4)
+    huge['evidence'] = {'S0': huge['evidence']['S0'], 'S1': huge['evidence']['S1']}
+    r.run(Journal(), SimpleNamespace(json=model), 'system', huge, lambda: None)
+    assert len(sent) == len(list(r.batches('system', huge)))  # the two cannot share a request; no extra check

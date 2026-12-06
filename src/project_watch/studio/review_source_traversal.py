@@ -323,9 +323,27 @@ def run(execution, llm, system, payload, guard):
     # already rejects a partial quote for a single point. The joint check is optional: if its
     # answer is unclear or unusable the earlier verdicts stand (its journal row stops a resend).
     joined = {row['field'] for row in checks if row['status'] == 'insufficient' and len(partial.get(row['field'], ())) >= 2}
+    groups = []
     if joined:
-        refs = set().union(*(r for field in joined for r in partial[field]))
-        combined = {**payload, 'fields': {f: t for f, t in payload['fields'].items() if f in joined},
+        groups.append((joined, set().union(*(r for field in joined for r in partial[field]))))
+    # A point that cites several sources (a merged detail sentence) cannot be partly supported
+    # by one batch, so the rule above never sees it. When its own sources fell into different
+    # batches and no batch contradicted it, those sources are checked once together.
+    insufficient = {row['field'] for row in checks if row['status'] == 'insufficient'} - joined
+    if insufficient:
+        plan = [set(batch['evidence']) for batch in batches(system, payload)]
+        split = {}
+        for field in sorted(insufficient):
+            refs = field_refs(payload, field) & set(payload['evidence'])
+            if len(refs) >= 2 and not any(refs <= batch for batch in plan):
+                split.setdefault(frozenset(refs), set()).add(field)
+        for refs, fields in sorted(split.items(), key=lambda kv: sorted(kv[0]))[:MAX_CITED_GROUPS]:
+            together = {**payload, 'fields': {f: t for f, t in payload['fields'].items() if f in fields},
+                        'evidence': {ref: source for ref, source in payload['evidence'].items() if ref in refs}}
+            if len(list(batches(system, together))) == 1:  # sources too large to share a request cannot be joined
+                groups.append((fields, set(refs)))
+    for fields, refs in groups:
+        combined = {**payload, 'fields': {f: t for f, t in payload['fields'].items() if f in fields},
                     'evidence': {ref: source for ref, source in payload['evidence'].items() if ref in refs}}
         from project_watch.studio.llm import ModelError
         from project_watch.studio.step_outcomes import ISOLATABLE
@@ -341,6 +359,33 @@ def run(execution, llm, system, payload, guard):
         checks = [again[row['field']] if row['field'] in again and again[row['field']]['status'] == 'supported' else row
                   for row in checks]
     return {'checks': checks}
+
+
+MAX_CITED_GROUPS = 4  # joint checks of a point's own sources per review
+
+
+def field_refs(payload, field):
+    """The source refs a reviewed field itself cites, from the payload's analysis; empty if unknown."""
+    analysis = payload.get('analysis')
+    if not isinstance(analysis, dict):
+        return set()
+    def walk(parts):
+        node = analysis
+        for part in parts:
+            if isinstance(node, dict):
+                node = node.get(part)
+            elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+                node = node[int(part)]
+            else:
+                return None
+        return node
+
+    parts = field.split('.')
+    for node in (analysis.get(field), walk(parts), walk(parts[:-1])):
+        refs = node.get('refs') if isinstance(node, dict) else None
+        if isinstance(refs, list):
+            return {r for r in refs if isinstance(r, str)}
+    return set()
 
 
 def cited_payload(payload):
