@@ -488,3 +488,67 @@ def test_first_hybrid_round_checks_persisted_excerpts_before_supplement(tmp_path
                                       'policy'}
         assert set(plan['sections']) == {'position', 'technology', 'chain', 'industry'}
         assert len(plan['evidence']) == expected
+
+
+def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_path):
+    app, web, connection, pid, runner = setup(tmp_path)
+    store, pipeline = app.state.studio_store, app.state.studio_pipeline
+    settings = StudioSettings(model=ModelConfig(base_url='https://open.bigmodel.cn/api/paas/v4',
+                                                model='glm-5.3-flash', api_key='synthetic-offline-key'))
+    pipeline.settings_store.save(settings)
+    binding = agent_analysis.approved_binding(settings.model)
+    grant = web.post(f'/api/studio/projects/{pid}/agent-grants', json={'permission': 'write', 'label': 'Offline'}).json()
+    unadmitted = payload(web.get(f'/api/studio/projects/{pid}').json()['project']['config_version'])
+    unadmitted['sources'][0].update(text='Written before hybrid analysis was switched on.', read_scope='partial',
+                                    url='https://company.example/news/0')
+    unadmitted['news'][0].update(key='before-hybrid')
+    for field in ('company', 'brief', 'deep'):
+        unadmitted.pop(field)
+    version = _write(web, pid, grant, unadmitted)['version']
+    target = web.get('/api/studio/settings').json()['hybrid_model_target']
+    assert enable(web, pid, connection, analyze_with_model=True,
+                  expected_analysis_binding=target['binding']).status_code == 200
+
+    def round_(n, category):
+        run_id = runner.enqueue(pid, 'manual')
+        assert runner._claim()['id'] == run_id
+        body = payload(version)
+        body['sources'][0].update(text=f'Synthetic Cells round {n} announcement.', read_scope='partial',
+                                  url=f'https://company.example/news/{n}')
+        body['news'][0].update(key=f'round-{n}', category=category)
+        for field in ('company', 'brief', 'deep'):
+            body.pop(field)
+        body.update(idempotency_key=f'round-{n}')
+        receipt = _write(web, pid, grant, body)
+        runner._finish(run_id, 'done', receipts=[receipt], review_binding=binding)
+        claim = store.claim('round')
+        assert claim['input_version'] == agent_analysis.PREFIX + run_id
+        store.finish(claim['id'], lease_token=claim.get('lease_token'))
+        return receipt['version'], JobExecution(store, claim).read_checkpoint(agent_analysis.INPUT)
+
+    version, first = round_(1, 'company')
+    version, second = round_(2, 'company')
+    assert len(first['evidence']) == 1
+    # Round 1's excerpt stays in scope; the one written before analysis was switched on was never admitted.
+    assert set(first['evidence']) < set(second['evidence']) and len(second['evidence']) == 2
+    assert 'brief' in second['pages']
+    # A competitor-only round keeps the narrow peer scope instead of reading every company excerpt.
+    version, peer = round_(3, 'competitor')
+    assert peer['pages'] == ['competition'] and len(peer['evidence']) == 1
+    version, peer_again = round_(4, 'competitor')
+    assert set(peer['evidence']) < set(peer_again['evidence']) and len(peer_again['evidence']) == 2
+    # An excerpt withdrawn since its round is no longer carried forward.
+    [withdrawn] = first['evidence']
+    store.evidence.dependencies.withdraw(pid, withdrawn, 'Synthetic withdrawal', actor='test')
+    version, later = round_(5, 'company')
+    assert withdrawn not in later['evidence'] and len(later['evidence']) == 4
+    # Carried history is bounded to the most recent excerpts.
+    agent_analysis.EARLIER_LIMIT = 2
+    try:
+        version, bounded = round_(6, 'company')
+    finally:
+        agent_analysis.EARLIER_LIMIT = 60
+    newest = (set(peer_again['evidence']) - set(peer['evidence'])) | (set(later['evidence']) - set(peer_again['evidence'])
+                                                                      - set(second['evidence']))
+    assert len(bounded['evidence']) == 3 and newest < set(bounded['evidence'])
+    assert not set(second['evidence']) & set(bounded['evidence'])
