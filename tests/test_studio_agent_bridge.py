@@ -165,6 +165,7 @@ def test_failed_batch_mcp_distinguishes_version_conflict_from_transport_failure(
             stale = await connection.call_tool('submit_monitoring_batch', {'results': payload(version + 1)})
             assert not stale.is_error and stale.structured_content['saved'] is False
             assert stale.structured_content['http_status'] == 409
+            assert stale.structured_content['message'].endswith('project configuration changed; read current version')
             body = payload(version)
             body['sources'][0]['read_scope'] = 'partial'
             body['background'] = [{'direction': 'company', 'refs': ['N1']}]
@@ -185,3 +186,22 @@ def test_failed_batch_mcp_distinguishes_version_conflict_from_transport_failure(
 
     asyncio.run(exercise())
     assert seen == [409, 200, 200, 200]
+
+
+def test_a_conflict_names_only_studios_own_fixed_reason():
+    replies = iter([
+        (409, b'{"detail": "idempotency key already used with another payload", "code": "version_conflict"}'),
+        (409, b'{"detail": "secret-ish remote text"}'),
+        (409, b'not json'),
+        (403, b'{"detail": "idempotency key already used with another payload"}'),
+    ])
+    client = AgentClient("http://localhost", "instance", "project", "pwa_token", transport=lambda *a: next(replies))
+    messages = []
+    for _ in range(4):
+        with pytest.raises(AgentClientError) as caught:
+            client.project()
+        messages.append(str(caught.value))
+    assert 'use a new idempotency_key' in messages[0]
+    assert all('secret-ish' not in m for m in messages)
+    assert messages[1] == messages[2] == 'Studio returned HTTP 409; read current state or check project grant'
+    assert messages[3] == 'Studio returned HTTP 403; read current state or check project grant'

@@ -218,7 +218,7 @@ def auto_prompt(project_id, project_name, server_name, *, collect_only=False, fo
             '   重要事件尽量读原文（公告、官网、权威媒体）。跳过导航页、行情页、聚合首页和与公司无实质关系的泛泛评论。'
             'search_project 只查本机项目，不是网络搜索；没有联网工具时明确报告缺口，不编造结果。\n'
             '3. 用 submit_monitoring_batch 分批写已核验的 news 和所引 sources，不等所有栏目。'
-            '写回需要 expected_version、idempotency_key 和稳定 producer。窗口内每个有实质内容的事件写一条 news，'
+            '写回需要 expected_version、idempotency_key 和稳定 producer；idempotency_key 本轮内唯一，含时分或序号，不沿用以前轮次的 key。窗口内每个有实质内容的事件写一条 news，'
             '同一事件的多篇报道合并成一条并引用多个来源；根据上轮 news 的标题、日期和来源比对，确为同一事件才沿用旧 key。'
             '首轮通常应有 15 到 40 条，后续轮次按窗口内实际变化写；确实不足时在最后说明查了哪些方面、哪里没有结果。'
             '超过 40 条时分批写入。每条 news 必须填 event_at（事件发生日期，不确定时用最早报道日期）；'
