@@ -197,3 +197,16 @@ def test_collect_saves_its_outcome_so_a_resumed_job_reads_nothing_again(tmp_path
     first = agent_sources.collect(pipeline, execution, None)
     assert first['evidence'] == ['f1', 's1'] and calls == ['filings', 'site']
     assert agent_sources.collect(pipeline, execution, None) == first and calls == ['filings', 'site']
+
+
+def test_an_excerpt_titled_as_the_brands_official_site_proposes_its_homepage(tmp_path):
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store = app.state.studio_store
+    with store._connect() as db:
+        db.execute("INSERT INTO studio_items(id,project_id,key,category,title,url,source,snippet,collected_at) "
+                   "VALUES ('i1',?,'k1','company','SynCel官网公司介绍','https://syncel.example/about','官网',"
+                   "'An English introduction','2026-12-01')", (pid,))
+        db.execute("INSERT INTO studio_items(id,project_id,key,category,title,url,source,snippet,collected_at) "
+                   "VALUES ('i2',?,'k2','company','官网 coverage','https://news.qq.com/a/1','媒体','x','2026-12-01')",
+                   (pid,))
+    assert agent_sources.candidates(store, pid, [NAME]) == ['https://syncel.example/']

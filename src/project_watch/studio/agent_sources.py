@@ -135,7 +135,17 @@ def candidates(store, pid, names):
     # A partner's or a newspaper's page names the company too; only a page calling itself the
     # official site may propose its homepage. The homepage must still carry the company name.
     official = [hit for hit in hits if _OFFICIAL.search(str(hit.get('title') or ''))]
-    return sw.official_candidates(official, names)
+    found = sw.official_candidates(official, names)
+    # A site titled in its brand ("INFevo官网") need not repeat the Chinese name in the excerpt;
+    # its homepage still has to carry the company name before it is adopted.
+    for hit in official:
+        url = sw.normalise_url(str(hit.get('url') or ''))
+        host = urlsplit(url).hostname if url else None
+        if host and not sw._not_official(host):
+            home = _homepage(url)
+            if home not in found:
+                found.append(home)
+    return found[:3]
 
 
 def _homepage(url):
