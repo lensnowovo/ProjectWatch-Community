@@ -208,6 +208,7 @@ def schedule(store, db, run_id, receipts, binding):
                                              'pages': pages, 'sections': sections,
                                              # From 2026-12-07: the company profile is built from the same excerpts.
                                              **({'profile': 1} if 'overview' in pages else {}),
+                                             **({'questions': 1} if not scoped_peer else {}),
                                              **({'peer_editorial': PEER_PROTOCOL} if scoped_peer else {})})))
     return job['id']
 
@@ -255,6 +256,11 @@ def run(pipeline, execution):
         profile = None
         if plan.get('profile'):
             _, profile = attempt(execution, 'agent_profile', lambda: build_profile(pipeline, execution, llm, context))
+        advisor = getattr(pipeline, 'question_advisor', None)
+        if plan.get('questions') and advisor is not None:
+            # Research questions were only assessed by the classic analysis; hybrid rounds left them all open.
+            attempt(execution, 'agent_questions', lambda: pipeline.questions.assess(
+                advisor, llm, pid, execution.store.get_project(pid) or {}))
     pages, sections = pages or {}, sections or {}
     published_pages, published_sections = pages.get('published', []), sections.get('published', [])
     return {'status': 'complete' if set(published_pages) == set(plan['pages'])
