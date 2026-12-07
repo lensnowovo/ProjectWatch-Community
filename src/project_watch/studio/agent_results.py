@@ -117,6 +117,11 @@ def _matching_event(db, project_id, producer, news, sources, company):
                            '$.agent_result.producer')=?""",
         (project_id, news.event_at.isoformat(), news.category, *sorted(urls), producer))
     matches = {row['id'] for row in rows if _same_event(news, row, company, row['url'])}
+    if not matches:
+        # An announcement the stable sources already listed: the same PDF is the same document.
+        matches = {row[0] for row in db.execute(
+            f"SELECT DISTINCT event_id FROM studio_items WHERE project_id=? AND key LIKE 'filing:%' "
+            f"AND url IN ({slots}) AND event_id IS NOT NULL", (project_id, *sorted(urls)))}
     # Existing history is untouched. A shared source can discuss multiple events.
     return next(iter(matches)) if len(matches) == 1 else None
 

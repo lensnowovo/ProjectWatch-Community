@@ -83,22 +83,33 @@ def file_news(store, pid, item, evidence_id, names):
         db.execute('BEGIN IMMEDIATE')
         if db.execute('SELECT 1 FROM studio_items WHERE project_id=? AND key=?', (pid, key)).fetchone():
             return None
-        for other_title, other_url in db.execute('SELECT title,url FROM studio_items WHERE project_id=?', (pid,)):
-            if other_url == url or (len(core) >= 8 and core in re.sub(r'\s+', '', other_title or '')):
+        if db.execute('SELECT 1 FROM studio_items WHERE project_id=? AND url=?', (pid, url)).fetchone():
+            return None
+        day = str(item.get('published_at') or '')[:10] or None
+        issuer = re.sub(r'\s+', '', str(item['extra'].get('sec_name') or ''))
+        # Codex's own report of this announcement: same core title and the same day or issuer.
+        # Generic titles ("2025年年度报告") of other issuers stay separate.
+        for other_title, other_day in db.execute(
+                "SELECT title,substr(coalesce(published_at,''),1,10) FROM studio_items WHERE project_id=? "
+                "AND key LIKE 'agent:%' AND category='company' AND relevant=1 AND coalesce(status,'')!='dismissed'",
+                (pid,)):
+            other = re.sub(r'\s+', '', other_title or '')
+            if len(core) >= 8 and core in other and ((day and other_day == day) or (issuer and issuer in other)):
                 return None
         _, record = _head(store, pid, 'agent-filing:' + digest([item['extra']['source_identity']]))
         passage = ((record or {}).get('parts') or [{}])[0].get('text', '')
-        importance = 'notable' if any(name in title for name in names) else 'routine'
-        day = str(item.get('published_at') or '')[:10] or None
+        summary = re.sub(r'\[第\d+页\]\s*…?', '', passage).strip(' …\n')[:600]
+        # The issuer prefix is not the subject: a listed company's own routine notice names itself.
+        importance = 'notable' if any(re.sub(r'\s+', '', name) in core for name in names) else 'routine'
         ts, event_id, item_id = now(), uuid.uuid4().hex, uuid.uuid4().hex
         db.execute('INSERT INTO studio_events (id,project_id,title,summary,impact,category,importance,event_at,'
                    'created_at,updated_at,notified_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-                   (event_id, pid, title, passage[:600], '', 'company', importance, day, ts, ts, ts))
+                   (event_id, pid, title, summary, '', 'company', importance, day, ts, ts, ts))
         db.execute('INSERT INTO studio_items (id,project_id,key,category,title,url,source,snippet,published_at,'
                    'collected_at,triaged,relevant,importance,summary,impact,extra,body,body_status,event_id) '
                    'VALUES (?,?,?,?,?,?,?,?,?,?,1,1,?,?,?,?,?,?,?)',
-                   (item_id, pid, key, 'company', title, url, '巨潮资讯', passage[:600], day, ts, importance,
-                    passage[:600], '', json.dumps({'stable_source': 'cninfo',
+                   (item_id, pid, key, 'company', title, url, '巨潮资讯', summary, day, ts, importance,
+                    summary, '', json.dumps({'stable_source': 'cninfo',
                                                    'assertion': 'Located passage of the announcement PDF'},
                                                   ensure_ascii=False), passage, 'filing_text', event_id))
         db.execute('INSERT INTO studio_item_evidence VALUES (?,?,?,?,?,?) ON CONFLICT(item_id) DO NOTHING',
