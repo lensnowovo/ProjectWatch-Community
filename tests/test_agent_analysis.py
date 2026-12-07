@@ -509,6 +509,8 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
     assert enable(web, pid, connection, analyze_with_model=True,
                   expected_analysis_binding=target['binding']).status_code == 200
 
+    claims = []
+
     def round_(n, category, background=False):
         run_id = runner.enqueue(pid, 'manual')
         assert runner._claim()['id'] == run_id
@@ -527,11 +529,20 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
         receipt = _write(web, pid, grant, body)
         runner._finish(run_id, 'done', receipts=[receipt], review_binding=binding)
         claim = store.claim('round')
+        claims.append(claim)
         assert claim['input_version'] == agent_analysis.PREFIX + run_id
         store.finish(claim['id'], lease_token=claim.get('lease_token'))
         return receipt['version'], JobExecution(store, claim).read_checkpoint(agent_analysis.INPUT)
 
     version, first = round_(1, 'company')
+    from project_watch.studio import dispatch
+    from project_watch.studio.dispatch import NotSent
+    with closing(store._connect()) as db:
+        # Public reads of the stable-sources step are admitted before the snapshot; other kinds never are.
+        assert agent_analysis.stable_reads_allowed(db, claims[0])
+        dispatch.check(db, claims[0], 'open_data', 'k', 'p')
+        with pytest.raises(NotSent):
+            dispatch.check(db, claims[0], 'search', 'k', 'p')
     with closing(store._connect()) as db, db:  # round 1 published its brief page and position judgment only
         db.execute('PRAGMA foreign_keys=OFF')
         db.executemany('INSERT INTO studio_insight_heads VALUES (?,?,?)',

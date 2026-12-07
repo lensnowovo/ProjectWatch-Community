@@ -3,104 +3,122 @@
 Codex rounds relied on open web search only. These two sources are fixed: cninfo full-text search
 finds announcements by listed partners or the company itself that name it, and the official
 website's home/news/product/team/careers pages carry the basics a profile needs. Every request
-goes through the analysis job's journal, so a resumed job replays instead of sending again.
-Results are saved as public excerpts and admitted to the same job's analysis snapshot.
+goes through the analysis job's journal (public read-only requests, admitted before the material
+snapshot only), so a resumed job replays instead of sending again. Results are saved as public
+excerpts and admitted to the same job's analysis snapshot. A failing source is recorded in the
+outcome and never stops the analysis.
 """
 
+import difflib
 import json
+import re
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlsplit
 
 from project_watch.studio.monitoring_contracts import EvidenceInput, EvidencePart
 from project_watch.studio.provenance import provenance
-from project_watch.studio.store import digest
+from project_watch.studio.store import digest, now
 
 CHECKPOINT = 'agent-stable-sources-v1'
 FILING_READS = 6  # new announcement PDFs read per round
 FILING_DAYS = 365
 SITE_CHARS = 6000
+SITE_SAME = 0.9  # a page whose lines are at least this similar keeps its saved version
+NO_MENTION = 'agent-filing-no-mention:'
+_OFFICIAL = re.compile(r'官网|官方网站|公司官网|公司介绍|关于我们|official\s*(?:site|website)|about\s*us', re.I)
+_PASS = ('request_outcome_unknown', 'request_budget', 'project_paused')
 
 
 def names_for(project):
+    """Trade name first (announcements use it), then registered names; at least three characters."""
     from project_watch.studio.agent_analysis import trade_name
     from project_watch.studio.pipeline import company_names
 
-    names = company_names(project)
-    for key in ('legal_name', 'name'):
-        short = trade_name(project.get(key))
-        if short and short not in names:
-            names.append(short)
-    return names
+    short = [trade_name(project.get(key)) for key in ('legal_name', 'name')]
+    return [n for n in dict.fromkeys([*short, *company_names(project)]) if n and len(n) >= 3]
 
 
-def _save(store, pid, source_key, version, *, title, url, published_at, text, website, read_scope='partial'):
+def _save(store, pid, source_key, version, *, title, url, published_at, text, website):
     return store.evidence.save(EvidenceInput(
         project_id=pid, source_key=source_key, extraction_version=version,
-        source_type='public_page', visibility='public', read_scope=read_scope,
+        source_type='public_page', visibility='public', read_scope='partial',
         source_metadata={'title': title[:300], 'url': url, 'published_at': published_at},
         **provenance(url, text, company_website=website or ''),
         parts=[EvidencePart(locator_kind='stored_text', locator='Stable public excerpt', text=text)]))['id']
 
 
-def _existing(store, pid, source_key):
+def _head(store, pid, source_key):
     with closing(store._connect()) as db:
-        row = db.execute('SELECT evidence_version_id FROM studio_evidence_heads WHERE project_id=? AND source_key=?',
+        row = db.execute('SELECT v.id,v.record FROM studio_evidence_heads h JOIN studio_evidence_versions v '
+                         'ON v.id=h.evidence_version_id WHERE h.project_id=? AND h.source_key=?',
                          (pid, source_key)).fetchone()
-    return row[0] if row else None
+    return (row[0], json.loads(row[1])) if row else (None, None)
+
+
+def _passes(exc):
+    """Errors that must reach the job: an unknown outcome, a spent budget, a pause, a lost lease."""
+    from project_watch.studio.http import HttpError
+
+    return (isinstance(exc, HttpError) and exc.code in _PASS) or (
+        isinstance(exc, RuntimeError) and not isinstance(exc, HttpError))
 
 
 def filings(pipeline, execution, http, project, names):
-    """Announcements whose PDF text names the company; each saved once, reused afterwards."""
+    """Announcements whose PDF text names the company; each saved once and reused afterwards."""
     from project_watch.studio.collection_pages import cninfo_page
-    from project_watch.studio.http import HttpError
     from project_watch.studio.pipeline import FILING_HOST, filing_passages
 
     pid = project['id']
     end = datetime.now(UTC).date()
     start = (end - timedelta(days=FILING_DAYS)).isoformat()
-    queries = list(dict.fromkeys(name for name in names if len(name) >= 3))[:2]
     hits, errors = {}, []
-    for query in queries:
+    for query in names[:2]:
         try:
             page = cninfo_page(http, query, start=start, end=end.isoformat())
-        except HttpError as exc:
-            if exc.code in ('request_outcome_unknown', 'request_budget', 'project_paused'):
+        except Exception as exc:
+            if _passes(exc):
                 raise
-            errors.append(exc.code)
+            errors.append(getattr(exc, 'code', type(exc).__name__))
             continue
         for item in page['items']:
             hits.setdefault(item['extra']['source_identity'], item)
+    missed = set(json.loads(execution.store.get_state(NO_MENTION + pid) or '[]'))
     saved, read = [], 0
     for identity, item in sorted(hits.items(), key=lambda kv: str(kv[1].get('published_at') or ''), reverse=True):
         key = 'agent-filing:' + digest([identity])
-        known = _existing(execution.store, pid, key)
+        known, _ = _head(execution.store, pid, key)
         if known:
             saved.append(known)
             continue
-        if read >= FILING_READS or not item['url'].startswith('https://' + FILING_HOST + '/'):
+        if identity in missed or read >= FILING_READS or not item['url'].startswith('https://' + FILING_HOST + '/'):
             continue
         read += 1
         try:
             response = http.get(item['url'], timeout=30)
-            if response.status != 200 or not response.body.startswith(b'%PDF'):
-                continue
-            passages = filing_passages(response.body, names)
-        except HttpError as exc:
-            if exc.code in ('request_outcome_unknown', 'request_budget', 'project_paused'):
+        except Exception as exc:
+            if _passes(exc):
                 raise
-            errors.append(exc.code)
+            errors.append(getattr(exc, 'code', type(exc).__name__))
             continue
-        except Exception:  # an unreadable PDF is skipped, not a failed round
-            continue
+        passages = ''
+        if response.status == 200 and response.body.startswith(b'%PDF'):
+            try:
+                passages = filing_passages(response.body, names)
+            except Exception:  # a malformed PDF is an unreadable source, nothing more
+                passages = ''
         if passages:
             saved.append(_save(execution.store, pid, key, 'agent-stable-filing-v1', title=item['title'],
                                url=item['url'], published_at=str(item.get('published_at') or '')[:10],
                                text=passages, website=project.get('website')))
+        elif response.status == 200:
+            missed.add(identity)  # read once; it does not name the company in extractable text
+    execution.store.set_state(NO_MENTION + pid, json.dumps(sorted(missed)[-500:]))
     return saved, {'announcements': len(hits), 'read': read, 'errors': errors[:5]}
 
 
 def candidates(store, pid, names):
-    """Homepages named by this project's saved public sources (Codex news and background)."""
+    """Homepages of this project's saved sources that present themselves as the official site."""
     from project_watch.studio import sitewatch as sw
 
     hits = []
@@ -115,14 +133,20 @@ def candidates(store, pid, names):
             meta = evidence.get('source_metadata') or {}
             hits.append({'url': meta.get('url') or '', 'title': meta.get('title') or '',
                          'snippet': (evidence.get('parts') or [{}])[0].get('text', '')[:300]})
-    return sw.official_candidates(hits, names)
+    # A partner's or a newspaper's page names the company too; only a page calling itself the
+    # official site may propose its homepage. The homepage must still carry the company name.
+    official = [hit for hit in hits if _OFFICIAL.search(str(hit.get('title') or ''))]
+    return sw.official_candidates(official, names)
 
 
 def _homepage(url):
-    from urllib.parse import urlsplit
-
     parts = urlsplit(url)
     return f'{parts.scheme}://{parts.netloc}/'
+
+
+def _same_page(record, blocks):
+    old = (record or {}).get('parts', [{}])[0].get('text', '').split('\n')
+    return bool(record) and difflib.SequenceMatcher(None, old, blocks).ratio() >= SITE_SAME
 
 
 def website(pipeline, execution, project, names):
@@ -134,6 +158,9 @@ def website(pipeline, execution, project, names):
     if transport is None or not hasattr(transport, 'get_response'):
         return [], {'status': 'no_transport'}
     pid = project['id']
+    discovery = mon.site_discovery(execution.store, pid)
+    if discovery.get('status') == 'dismissed':
+        return [], {'status': 'dismissed'}
     site_names = sw.site_names(project.get('short_name'), project.get('name'), project.get('legal_name'),
                                project.get('aliases'), names)
     home = project.get('website') or None
@@ -146,11 +173,22 @@ def website(pipeline, execution, project, names):
     report = mon.check_sites(pipeline.monitor, transport, pid, home, execution=execution,
                              candidates=tried or None, names=site_names, record_changes=False, force=True,
                              on_snapshot=lambda page, blocks: pages.append((page, blocks)))
+    if report.get('found'):
+        # Same record the classic round keeps, so the owner can see and dismiss the adopted site.
+        execution.store.set_state(f'site_discovery:{pid}', json.dumps(
+            {'checked_at': now(), 'names': site_names[:4], 'status': 'found', 'url': report['found'],
+             'matched': report.get('matched', ''), 'tried': report.get('tried', []), 'via': 'agent_sources'},
+            ensure_ascii=False))
     saved = []
     for page, blocks in pages:
+        key = 'agent-site:' + digest([page['url']])
+        known, record = _head(execution.store, pid, key)
+        if known and _same_page(record, blocks):
+            saved.append(known)  # footer dates and rotating lists do not make the page a new source
+            continue
         text = '\n'.join(blocks)[:SITE_CHARS]
         if text.strip():
-            saved.append(_save(execution.store, pid, 'agent-site:' + page['url'][:400], 'agent-stable-site-v1',
+            saved.append(_save(execution.store, pid, key, 'agent-stable-site-v1',
                                title=f"公司官网 · {page['label']}", url=page['url'], published_at='',
                                text=text, website=_homepage(page['url'])))
     return saved, {'status': 'found' if report.get('found') else 'checked', 'pages': len(pages),
@@ -165,13 +203,18 @@ def collect(pipeline, execution, settings):
     pid = execution.job['project_id']
     project = execution.store.get_project(pid) or {}
     names = names_for(project)
-    _, http, _, _ = pipeline.tools(settings, execution=execution)
     evidence, outcome = [], {}
     if names:
-        ids, outcome['filings'] = filings(pipeline, execution, http, project, names)
-        evidence += ids
-        ids, outcome['site'] = website(pipeline, execution, project, names)
-        evidence += ids
+        _, http, _, _ = pipeline.tools(settings, execution=execution)
+        for name, read in (('filings', lambda: filings(pipeline, execution, http, project, names)),
+                           ('site', lambda: website(pipeline, execution, project, names))):
+            try:
+                ids, outcome[name] = read()
+            except Exception as exc:
+                if _passes(exc):
+                    raise
+                ids, outcome[name] = [], {'status': 'failed', 'error': getattr(exc, 'code', type(exc).__name__)}
+            evidence += ids
     result = {'evidence': sorted(set(evidence)), **outcome}
     execution.checkpoint(CHECKPOINT, result)
     return result

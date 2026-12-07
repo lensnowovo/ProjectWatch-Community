@@ -64,8 +64,8 @@ def test_announcements_naming_the_company_are_saved_once_and_reused(tmp_path, mo
     assert NAME in record['parts'][0]['text'] and record['source_metadata']['title'].startswith('Listed Partner')
     sent.clear()
     again, outcome = agent_sources.filings(None, execution, cninfo(rows, pdfs, sent), project, [NAME])
-    assert again == saved  # the saved announcement is reused without reading its PDF again
-    assert not any(url.endswith('1.PDF') for url in sent)
+    assert again == saved and outcome['read'] == 0  # saved filings are reused, others are not read again
+    assert not any(url.endswith('.PDF') for url in sent)
 
 
 def test_new_announcement_reads_are_bounded_per_round(tmp_path, monkeypatch):
@@ -121,6 +121,58 @@ def test_the_official_site_is_found_from_saved_sources_and_its_pages_become_exce
     # The next round reads the same pages without searching for the site again.
     again, outcome = agent_sources.website(pipeline, Execution(store, pid), store.get_project(pid), [NAME])
     assert outcome['pages'] == 2 and sorted(again) == sorted(saved)  # unchanged pages keep their versions
+
+
+def test_a_partner_page_that_names_the_company_does_not_become_its_website(tmp_path):
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store, pipeline = app.state.studio_store, app.state.studio_pipeline
+    with store._connect() as db:
+        db.execute("INSERT INTO studio_items(id,project_id,key,category,title,url,source,snippet,collected_at) "
+                   "VALUES ('i1',?,'k1','company',?,'https://partner.example/news/1','合作方',?,'2026-12-01')",
+                   (pid, f'Partner signs with {NAME}', f'{NAME} and Partner'))
+    site = Site({'https://partner.example/': f'<html><body><h1>Partner</h1><p>News: {NAME}</p><p>a</p><p>b</p></body></html>'})
+    pipeline.article_reader = SimpleNamespace(transport=site)
+    saved, outcome = agent_sources.website(pipeline, Execution(store, pid), store.get_project(pid), [NAME])
+    assert saved == [] and outcome == {'status': 'no_candidate'} and site.requests == []
+
+
+def test_a_minor_page_change_keeps_the_saved_version(tmp_path):
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store, pipeline = app.state.studio_store, app.state.studio_pipeline
+    lines = ''.join(f'<p>{NAME} capability line {n}.</p>' for n in range(20))
+    pages = {'https://cells.example/': f'<html><body><h1>{NAME} official site</h1>{lines}<p>Copyright 2025</p></body></html>'}
+    store.upsert_project(pid, {**store.get_project(pid), 'website': 'https://cells.example/'}, consent=True)
+    pipeline.article_reader = SimpleNamespace(transport=Site(pages))
+    first, _ = agent_sources.website(pipeline, Execution(store, pid), store.get_project(pid), [NAME])
+    pages['https://cells.example/'] = pages['https://cells.example/'].replace('Copyright 2025', 'Copyright 2026')
+    second, _ = agent_sources.website(pipeline, Execution(store, pid), store.get_project(pid), [NAME])
+    assert first == second
+    pages['https://cells.example/'] = f'<html><body><h1>{NAME} official site</h1><p>New business line.</p><p>x</p><p>y</p></body></html>'
+    third, _ = agent_sources.website(pipeline, Execution(store, pid), store.get_project(pid), [NAME])
+    assert third != first
+
+
+def test_a_failing_source_is_recorded_and_the_other_still_runs(tmp_path, monkeypatch):
+    from project_watch.studio.http import HttpError
+
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store, pipeline = app.state.studio_store, app.state.studio_pipeline
+
+    def refused(*_args):
+        raise HttpError('project_not_consented')
+    monkeypatch.setattr(agent_sources, 'filings', refused)
+    monkeypatch.setattr(agent_sources, 'website', lambda *a: (['s1'], {'pages': 1}))
+    monkeypatch.setattr(pipeline, 'tools', lambda *_a, **_k: (None, None, None, None))
+    result = agent_sources.collect(pipeline, Execution(store, pid), None)
+    assert result == {'evidence': ['s1'], 'filings': {'status': 'failed', 'error': 'project_not_consented'},
+                      'site': {'pages': 1}}
+
+    def lease_lost(*_args):
+        raise RuntimeError('job lease expired or replaced')
+    monkeypatch.setattr(agent_sources, 'filings', lease_lost)
+    import pytest
+    with pytest.raises(RuntimeError):
+        agent_sources.collect(pipeline, Execution(store, pid), None)
 
 
 def test_no_site_is_adopted_when_no_candidate_names_the_company(tmp_path):

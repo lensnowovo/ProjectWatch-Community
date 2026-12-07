@@ -24,6 +24,9 @@ def public_read_request(method, url, headers, body):
             'searchkey', 'sdate', 'edate', 'isfulltext', 'sortName', 'sortType', 'pageNum', 'pageSize'},
     }
     parameters = contracts.get((endpoint.hostname, endpoint.path))
+    if endpoint.hostname == 'static.cninfo.com.cn' and re.fullmatch(
+            r'/finalpage/\d{4}-\d{2}-\d{2}/\d{1,20}\.(?:PDF|pdf)', endpoint.path):
+        parameters = set()  # an announcement PDF named by the search endpoint
     if endpoint.hostname == 'patents.google.com' and re.fullmatch(r'/patent/[A-Z]{2}[0-9]{4,14}[A-Z][0-9]{0,2}/en', endpoint.path):
         parameters = set()
     return (method == 'GET' and body is None and endpoint.scheme == 'https' and not endpoint.fragment

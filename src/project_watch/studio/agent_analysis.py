@@ -92,6 +92,17 @@ def dispatch_allowed(db, job):
     return True
 
 
+def stable_reads_allowed(db, job):
+    """Public read-only requests of the stable-sources step: planned, permitted, before the snapshot."""
+    from project_watch.studio import material_snapshot
+
+    if not allowed(db, job):
+        return False
+    row = db.execute('SELECT data FROM studio_job_checkpoints WHERE job_id=? AND stage=?', (job['id'], INPUT)).fetchone()
+    return bool(json.loads(row[0]).get('stable_sources')) and material_snapshot._existing(
+        db, job['project_id'], material_snapshot.KEY + ':' + job['id']) is None
+
+
 def _save_excerpt(store, db, project_id, source_key, extraction_version, source, website):
     body = source['text']
     return store.evidence.save(EvidenceInput(
