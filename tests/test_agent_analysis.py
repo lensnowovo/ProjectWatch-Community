@@ -509,7 +509,7 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
     assert enable(web, pid, connection, analyze_with_model=True,
                   expected_analysis_binding=target['binding']).status_code == 200
 
-    def round_(n, category):
+    def round_(n, category, background=False):
         run_id = runner.enqueue(pid, 'manual')
         assert runner._claim()['id'] == run_id
         body = payload(version)
@@ -519,6 +519,11 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
         for field in ('company', 'brief', 'deep'):
             body.pop(field)
         body.update(idempotency_key=f'round-{n}')
+        if background:
+            body['sources'].append({'id': 'BG', 'kind': 'public', 'title': 'Company profile',
+                                    'url': 'https://company.example/about', 'published_at': '2024-01-01',
+                                    'text': 'Synthetic Cells was founded in 2020.', 'read_scope': 'partial'})
+            body['background'] = [{'direction': 'company', 'refs': ['BG']}]
         receipt = _write(web, pid, grant, body)
         runner._finish(run_id, 'done', receipts=[receipt], review_binding=binding)
         claim = store.claim('round')
@@ -527,14 +532,21 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
         return receipt['version'], JobExecution(store, claim).read_checkpoint(agent_analysis.INPUT)
 
     version, first = round_(1, 'company')
-    version, second = round_(2, 'company')
+    with closing(store._connect()) as db, db:  # round 1 published its brief page and position judgment only
+        db.execute('PRAGMA foreign_keys=OFF')
+        db.executemany('INSERT INTO studio_insight_heads VALUES (?,?,?)',
+                       [(pid, 'page-summary:brief', 'synthetic'), (pid, 'snapshot-section:position', 'synthetic')])
+    version, second = round_(2, 'chain')
     assert len(first['evidence']) == 1
     # Round 1's excerpt stays in scope; the one written before analysis was switched on was never admitted.
     assert set(first['evidence']) < set(second['evidence']) and len(second['evidence']) == 2
-    assert 'brief' in second['pages']
+    assert 'brief' in second['pages'] and second['profile'] == 1 and second['questions'] == 1
     # A competitor-only round keeps the narrow peer scope instead of reading every company excerpt.
     version, peer = round_(3, 'competitor')
-    assert peer['pages'] == ['competition'] and len(peer['evidence']) == 1
+    # A later round retries what an earlier one planned but never published.
+    assert second['pages'] == ['brief', 'chain', 'external', 'overview'] and second['sections'] == ['chain']
+    assert peer['pages'] == ['competition'] and len(peer['evidence']) == 1 and 'profile' not in peer
+    assert 'questions' not in peer
     version, peer_again = round_(4, 'competitor')
     assert set(peer['evidence']) < set(peer_again['evidence']) and len(peer_again['evidence']) == 2
     # An excerpt withdrawn since its round is no longer carried forward.
@@ -552,3 +564,131 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
                                                                       - set(second['evidence']))
     assert len(bounded['evidence']) == 3 and newest < set(bounded['evidence'])
     assert not set(second['evidence']) & set(bounded['evidence'])
+    # Company background (profile material) is carried beyond the bound.
+    version, _ = round_(7, 'company', background=True)
+    with closing(store._connect()) as db:
+        [kept] = [r[0] for r in db.execute("SELECT id FROM studio_evidence_versions WHERE project_id=? "
+                                             "AND source_key LIKE 'agent-background:%'", (pid,))]
+    agent_analysis.EARLIER_LIMIT = 0
+    try:
+        version, eighth = round_(8, 'company')
+    finally:
+        agent_analysis.EARLIER_LIMIT = 60
+    assert kept in eighth['evidence'] and len(eighth['evidence']) == 2
+
+
+def test_the_company_profile_is_built_from_the_jobs_admitted_excerpts(tmp_path):
+    from types import SimpleNamespace
+
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store, pipeline = app.state.studio_store, app.state.studio_pipeline
+    name = store.get_project(pid)['name']
+    text = f'{name}成立于2020年，总部位于杭州，主营合成细胞检测产品。'
+    with closing(store._connect()) as db, db:
+        eid = agent_analysis.register_background(store, db, pid, 'company', {
+            'url': 'https://company.example/about', 'title': '公司介绍', 'published_at': '2025-01-01', 'text': text}, '')
+        materials = [{'evidence_version_id': eid, 'evidence': material_snapshot._permitted(db, pid, eid)}]
+        versions = db.execute('SELECT COUNT(*) FROM studio_evidence_versions').fetchone()[0]
+    sent = []
+
+    def answer(system, user, **kwargs):
+        sent.append(user)
+        return {'facts': [
+            {'kind': 'founded', 'label': '成立时间', 'text': '成立于2020年', 'date': '2020',
+             'refs': [{'ref': 'P1', 'quote': '成立于2020年'}]},
+            {'kind': 'business', 'label': '主营业务', 'text': '主营合成细胞检测产品',
+             'refs': [{'ref': 'P1', 'quote': '主营合成细胞检测产品'}]},
+            {'kind': 'location', 'label': '总部', 'text': '总部位于杭州', 'refs': [{'ref': 'P1', 'quote': '总部位于杭州'}]},
+            {'kind': 'person', 'label': '某人', 'text': '创始人为某人', 'refs': [{'ref': 'P1', 'quote': '创始人为某人'}]}]}
+
+    checkpoints = {}
+    execution = SimpleNamespace(job={'project_id': pid}, store=store, read_checkpoint=checkpoints.get,
+                                checkpoint=checkpoints.__setitem__)
+    llm = SimpleNamespace(ready=True, json=answer)
+    outcome = agent_analysis.build_profile(pipeline, execution, llm, {'materials': materials})
+    assert outcome == {'status': 'partial', 'facts': 3, 'published': True}  # the unquoted founder is dropped
+    profile = store.get_public_profile(pid)
+    assert {f['kind'] for f in profile['facts']} == {'founded', 'business', 'location'}
+    assert all(r['evidence_version_id'] == eid for f in profile['facts'] for r in f['refs'])
+    with closing(store._connect()) as db:
+        assert db.execute('SELECT COUNT(*) FROM studio_evidence_versions').fetchone()[0] == versions  # no copies
+        assert not db.execute("SELECT 1 FROM studio_jobs WHERE project_id=? AND kind='brief'", (pid,)).fetchone()
+    # A resumed job reuses its saved outcome and sends nothing.
+    assert agent_analysis.build_profile(pipeline, execution, llm, {'materials': materials}) == outcome
+    assert len(sent) == 1
+    # A rebuild that only found the founding date keeps the other kinds from the current profile.
+    later = SimpleNamespace(job={'project_id': pid}, store=store, read_checkpoint={}.get, checkpoint=lambda *_: None)
+    thin = SimpleNamespace(ready=True, json=lambda *_a, **_k: {'facts': [answer('', '')['facts'][0]]})
+    merged = agent_analysis.build_profile(pipeline, later, thin, {'materials': materials})
+    assert merged['published'] is True and merged['facts'] == 3
+    profile = store.get_public_profile(pid)
+    assert {f['kind'] for f in profile['facts']} == {'founded', 'business', 'location'}
+    assert profile['dependency']['status'] == 'current' and eid in profile['evidence_ids']
+
+
+def test_a_question_whose_inputs_changed_does_not_fail_the_analysis(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(agent_analysis, 'settle_backfilled_hits', lambda *_args: None)
+
+    def changed(*_args):
+        raise ValueError('question input changed before commit')
+    routed = []
+    watches = [{'id': 'q1', 'status': 'active'}, {'id': 'q2', 'status': 'retired'},
+               {'id': 'r1', 'status': 'active', 'scope_kind': 'relation'}]
+    questions = SimpleNamespace(assess=changed, monitor=SimpleNamespace(watchpoints=lambda _pid: watches),
+                                route_existing_events=lambda pid, ids: routed.append(ids) or 3)
+    pipeline = SimpleNamespace(questions=questions,
+                               monitoring_plan=SimpleNamespace(explorations=SimpleNamespace(refresh=lambda *_: None)))
+    execution = SimpleNamespace(job={'project_id': 'p'}, store=SimpleNamespace(get_project=lambda _pid: {}))
+    assert agent_analysis.assess_questions(pipeline, execution, object(), object()) == {
+        'skipped': 'question input changed before commit'}
+    assert routed == [['q1']]  # Codex news is routed to open questions before they are assessed
+    questions.assess = lambda *_args: 2
+    assert agent_analysis.assess_questions(pipeline, execution, object(), object()) == {'routed': 3, 'written': 2}
+
+
+
+def test_gaps_are_retried_a_bounded_number_of_times_and_never_borrow_peer_pages():
+    company = {'pages': ['brief', 'external', 'overview'], 'sections': ['position', 'chain']}
+    peer = {'pages': ['competition'], 'sections': ['position'], 'peer_editorial': 5}
+    pages, sections = agent_analysis.with_gaps(['brief', 'chain'], ['chain'], [company, peer],
+                                               {'page-summary:brief', 'snapshot-section:position'})
+    assert pages == ['brief', 'chain', 'external', 'overview'] and sections == ['chain']
+    # A peer round's unpublished competition page is left to the peer protocol.
+    assert 'competition' not in agent_analysis.with_gaps(['brief'], [], [peer], set())[0]
+    # After GAP_ATTEMPTS planned rounds without a publication, the gap is no longer added.
+    tried = [{'pages': ['technology'], 'sections': ['technology']}] * agent_analysis.GAP_ATTEMPTS
+    assert agent_analysis.with_gaps(['brief'], [], tried, set()) == (['brief'], [])
+    # An unknown or removed page name is never targeted.
+    assert agent_analysis.with_gaps(['brief'], [], [{'pages': ['retired-page'], 'sections': []}], set())[0] == ['brief']
+
+
+@pytest.mark.parametrize('legal, short', [
+    ('杭州德睿智药科技有限公司', '德睿智药'), ('奇异摩尔（衢州）集成电路股份有限公司', '奇异摩尔'),
+    ('北京无界进化科技有限公司', '无界进化'), ('无界进化', '无界进化'), ('科技有限公司', ''), ('', ''),
+    ('北京银行股份有限公司', ''), ('深圳机器人科技有限公司', ''), ('苏州工业园区生物医药发展有限公司', ''),
+    ('上海医药集团股份有限公司', ''), ('华为技术有限公司', '')])
+def test_profile_sources_match_the_trade_name_the_excerpts_use(legal, short):
+    assert agent_analysis.trade_name(legal) == short
+
+
+def test_routing_old_news_to_questions_neither_alerts_nor_reads_as_recent(tmp_path):
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store = app.state.studio_store
+    with closing(store._connect()) as db, db:
+        db.execute('PRAGMA foreign_keys=OFF')
+        db.execute("INSERT INTO studio_watchpoints(id,project_id,text,label,queries,criteria,created_at) "
+                   "VALUES ('w1',?,'q','q','[]','','2026-01-01')", (pid,))
+        for item, published in (('old', '2026-01-05'), ('new', '2026-12-06')):
+            db.execute("INSERT INTO studio_items(id,project_id,key,category,title,url,source,snippet,published_at,"
+                       "collected_at) VALUES (?,?,?,'company','t','https://e.example','s','',?,?)",
+                       (item, pid, item, published, published))
+            db.execute("INSERT INTO studio_watch_hits(watch_id,item_id,created_at) VALUES ('w1',?,?)",
+                       (item, '2026-12-07T00:00:01+00:00'))
+    agent_analysis.settle_backfilled_hits(store, pid, ['w1'], '2026-12-07T00:00:00+00:00')
+    with closing(store._connect()) as db:
+        rows = dict((r[0], (r[1], r[2])) for r in db.execute(
+            "SELECT item_id,created_at,notified_at FROM studio_watch_hits WHERE watch_id='w1'"))
+    assert rows['old'][0] == '2026-01-05' and rows['old'][1]  # dated by the news, already notified
+    assert rows['new'] == ('2026-12-07T00:00:01+00:00', None)  # recent news still alerts

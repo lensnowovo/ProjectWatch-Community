@@ -78,3 +78,17 @@ def test_late_brief_cannot_overwrite_after_relationship_correction(tmp_path):
     assert result["status"] == "stale"
     assert service.store.get_brief(pid)["headline"] == "Previously saved"
     assert service.store.get_brief(pid)["dependency"]["status"] == "stale"
+
+
+def test_an_active_agent_project_waits_for_its_next_round_instead_of_a_classic_rebuild(tmp_path):
+    service, pid = make_service(tmp_path / "flow.sqlite3")
+    deps = service.evidence.dependencies
+    old = service.evidence.save(sample(pid, "Old"))
+    deps.track(pid, "public_profile", "public_profile", [old["id"]])
+    service.evidence.save(sample(pid, "New"))
+    worker = worker_for(service)
+    with closing(service.store._connect()) as db, db:
+        db.execute("UPDATE studio_projects SET execution_mode='agent', status='active' WHERE project_id=?", (pid,))
+    worker.dispatch_rebuilds(model_ready=True)  # an agent project gets no classic job (it used to raise KeyError)
+    assert not service.store.jobs(pid)
+    assert deps.pending(pid)[0]["status"] == "awaiting_source_update"

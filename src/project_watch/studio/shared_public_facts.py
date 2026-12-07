@@ -80,7 +80,7 @@ def _clean(value, sections, pages, batch, *, judgment_refs=None, page_groups=Non
     judgment_refs = set(batch) if judgment_refs is None else set(judgment_refs)
     grouped = [set(batch)] if page_groups is None else [set(group) for group in page_groups]
     judgments, j_complete = grounded(value.get('judgments'), [judgment_refs])
-    page_facts, p_complete = grounded(value.get('pages'), grouped, keep_anchors=recover)
+    page_facts, p_complete = grounded(_company_page(value.get('pages'), pages), grouped, keep_anchors=recover)
     checked_judgments = section_drafting._clean(judgments, sections, judgment_refs)
     checked_pages = section_drafting._clean(page_facts, pages, set(batch),
                                            {page: (page_drafting.FIELD,) for page in pages})
@@ -89,6 +89,22 @@ def _clean(value, sections, pages, batch, *, judgment_refs=None, page_groups=Non
             'pages_complete': p_complete and len(page_facts) == len(checked_pages),
             **({'page_recovery': {p: [sorted(anchors) for anchors in groups.values() if anchors]
                                   for p, groups in recovery.items() if any(groups.values())}} if recover else {})}
+
+
+COMPANY_PAGES = ('brief', 'overview', 'external')
+
+
+def _company_page(rows, pages):
+    """A company fact filed under a company page this round did not request goes to one it did.
+
+    A live reply put all twelve company facts under "external" while the round asked for "brief";
+    every one was dropped and no page was written. Quotes are still checked as before.
+    """
+    target = next((page for page in COMPANY_PAGES if page in pages), None)
+    if not isinstance(rows, list) or target is None:
+        return rows
+    return [{**row, 'section': target} if isinstance(row, dict) and row.get('section') in COMPANY_PAGES
+            and row['section'] not in pages else row for row in rows]
 
 
 FACT_GUIDANCE = (

@@ -33,6 +33,23 @@ def test_saved_section_partial_is_not_reported_as_complete(tmp_path):
     assert result['label'] == '材料已保存，部分分析未完成'
 
 
+def test_a_round_that_published_every_planned_page_is_not_reported_as_unfinished(tmp_path):
+    store, _, job = setup(tmp_path)
+    execution = JobExecution(store, job)
+    execution.checkpoint_chunked('analyze_publication_v1', dict(status='partial', sections={}))
+    execution.checkpoint_chunked('page-summary-v2:result', dict(status='partial', pages={}))
+    execution.checkpoint_chunked('analyze_result_v1', dict(status='complete', pages=['brief'], published=['industry']))
+    assert store.finish(job['id'], lease_token=job['lease_token'])
+    with closing(store._connect()) as db:
+        assert projection(db, row(store, job))['state'] == 'done'
+    # An optional step that failed is still reported.
+    with closing(store._connect()) as db, db:
+        db.execute('INSERT INTO studio_job_checkpoints VALUES (?,?,?)', (job['id'], 'independent-step-failures-v1',
+                                                                      json.dumps({'agent_questions': {'status': 'blocked'}})))
+    with closing(store._connect()) as db:
+        assert projection(db, row(store, job))['label'] == '材料已保存，部分分析未完成'
+
+
 def row(store, job):
     with closing(store._connect()) as db:
         return dict(db.execute('SELECT * FROM studio_jobs WHERE id=?', (job['id'],)).fetchone())

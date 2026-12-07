@@ -20,6 +20,6 @@ test('public profile sources link to the original, not an empty private file ID'
 
 test('company news renders an Agent summary without legacy outlook fields', () => {
   assert.match(read('landscape.tsx'), /detail\.brief\.origin\?\.producer/);
-  assert.match(read('landscape.tsx'), /!stale && detail\.brief\?\.summary/);
-  assert.match(read('landscape.tsx'), /<p className="side-text">\{detail\.brief\.summary\}<\/p>/);
+  assert.match(read('landscape.tsx'), /const reading = detail\.brief\?\.summary \|\| \(page && !page\.historical \? page\.text : ""\)/);
+  assert.match(read('landscape.tsx'), /!stale && reading \? <p className="side-text">\{reading\}<\/p>/);
 });
