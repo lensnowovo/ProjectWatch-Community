@@ -541,12 +541,13 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
     # Round 1's excerpt stays in scope; the one written before analysis was switched on was never admitted.
     assert set(first['evidence']) < set(second['evidence']) and len(second['evidence']) == 2
     assert 'brief' in second['pages'] and second['profile'] == 1 and second['questions'] == 1
+    assert second['stable_sources'] == 1
     # A competitor-only round keeps the narrow peer scope instead of reading every company excerpt.
     version, peer = round_(3, 'competitor')
     # A later round retries what an earlier one planned but never published.
     assert second['pages'] == ['brief', 'chain', 'external', 'overview'] and second['sections'] == ['chain']
     assert peer['pages'] == ['competition'] and len(peer['evidence']) == 1 and 'profile' not in peer
-    assert 'questions' not in peer
+    assert 'questions' not in peer and 'stable_sources' not in peer
     version, peer_again = round_(4, 'competitor')
     assert set(peer['evidence']) < set(peer_again['evidence']) and len(peer_again['evidence']) == 2
     # An excerpt withdrawn since its round is no longer carried forward.

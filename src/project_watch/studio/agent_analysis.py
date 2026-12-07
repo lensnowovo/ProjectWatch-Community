@@ -231,6 +231,7 @@ def schedule(store, db, run_id, receipts, binding):
                                                      'SELECT 1 FROM studio_public_profile WHERE project_id=?',
                                                      (pid,)).fetchone()) else {}),
                                              **({'questions': 1} if not scoped_peer else {}),
+                                             **({'stable_sources': 1} if not scoped_peer else {}),
                                              **({'peer_editorial': PEER_PROTOCOL} if scoped_peer else {})})))
     return job['id']
 
@@ -253,7 +254,14 @@ def run(pipeline, execution):
         return {'status': 'partial', 'reason': 'model_binding_changed', 'published': [], 'pages': []}
     _, _, llm, _ = pipeline.tools(settings, execution=execution)
     pid = execution.job['project_id']
-    snapshot = material_snapshot.capture(execution, version_ids=plan['evidence'])
+    evidence = plan['evidence']
+    if plan.get('stable_sources'):
+        # Announcements and the official website, read once per job alongside Codex's excerpts.
+        from project_watch.studio import agent_sources
+
+        _, found = attempt(execution, 'agent_sources', lambda: agent_sources.collect(pipeline, execution, settings))
+        evidence = sorted(set(evidence) | set((found or {}).get('evidence', ())))
+    snapshot = material_snapshot.capture(execution, version_ids=evidence)
     context = material_snapshot.read(execution.store, pid, snapshot['id'])
     if not context['materials']:
         return {'status': 'partial', 'reason': 'no_permitted_excerpts', 'published': [], 'pages': []}
@@ -373,8 +381,8 @@ def profile_hits(store, pid, materials):
             hit = {'url': meta.get('url') or '', 'title': meta.get('title') or '', 'body': parts[0]['text'],
                    'published_at': meta.get('published_at'), 'evidence_version_id': material['evidence_version_id']}
             key = evidence['source_key']
-            if key.startswith('agent-background:'):
-                background.append(hit)
+            if key.startswith(('agent-background:', 'agent-site:', 'agent-filing:')):
+                background.append(hit)  # company basics: background, official site pages, announcements
             elif key.startswith('item:'):
                 row = db.execute('SELECT category FROM studio_items WHERE project_id=? AND id=?', (pid, key[5:])).fetchone()
                 if row and row[0] == 'company':
