@@ -628,11 +628,19 @@ def test_a_question_whose_inputs_changed_does_not_fail_the_analysis():
 
     def changed(*_args):
         raise ValueError('question input changed before commit')
-    pipeline = SimpleNamespace(questions=SimpleNamespace(assess=changed),
+    routed = []
+    watches = [{'id': 'q1', 'status': 'active'}, {'id': 'q2', 'status': 'retired'},
+               {'id': 'r1', 'status': 'active', 'scope_kind': 'relation'}]
+    questions = SimpleNamespace(assess=changed, monitor=SimpleNamespace(watchpoints=lambda _pid: watches),
+                                route_existing_events=lambda pid, ids: routed.append(ids) or 3)
+    pipeline = SimpleNamespace(questions=questions,
                                monitoring_plan=SimpleNamespace(explorations=SimpleNamespace(refresh=lambda *_: None)))
     execution = SimpleNamespace(job={'project_id': 'p'}, store=SimpleNamespace(get_project=lambda _pid: {}))
     assert agent_analysis.assess_questions(pipeline, execution, object(), object()) == {
         'skipped': 'question input changed before commit'}
+    assert routed == [['q1']]  # Codex news is routed to open questions before they are assessed
+    questions.assess = lambda *_args: 2
+    assert agent_analysis.assess_questions(pipeline, execution, object(), object()) == {'routed': 3, 'written': 2}
 
 
 

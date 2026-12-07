@@ -226,7 +226,10 @@ def schedule(store, db, run_id, receipts, binding):
                (job['id'], INPUT, json.dumps({'binding': binding, 'evidence': sorted(evidence),
                                              'pages': pages, 'sections': sections,
                                              # From 2026-12-07: the company profile is built from the same excerpts.
-                                             **({'profile': 1} if 'overview' in pages else {}),
+                                             **({'profile': 1} if not scoped_peer and (
+                                                 'overview' in pages or not db.execute(
+                                                     'SELECT 1 FROM studio_public_profile WHERE project_id=?',
+                                                     (pid,)).fetchone()) else {}),
                                              **({'questions': 1} if not scoped_peer else {}),
                                              **({'peer_editorial': PEER_PROTOCOL} if scoped_peer else {})})))
     return job['id']
@@ -293,7 +296,12 @@ def assess_questions(pipeline, execution, advisor, llm):
     pid = execution.job['project_id']
     try:
         pipeline.monitoring_plan.explorations.refresh(pid, pipeline.questions)
-        return {'written': pipeline.questions.assess(advisor, llm, pid, execution.store.get_project(pid) or {})}
+        # Codex news is never routed to questions on write; without hits every question stayed open.
+        watches = [w['id'] for w in pipeline.questions.monitor.watchpoints(pid)
+                   if w.get('status') != 'retired' and w.get('scope_kind') != 'relation']
+        routed = pipeline.questions.route_existing_events(pid, watches) if watches else 0
+        return {'routed': routed,
+                'written': pipeline.questions.assess(advisor, llm, pid, execution.store.get_project(pid) or {})}
     except ValueError as exc:
         return {'skipped': str(exc)[:200]}
 
