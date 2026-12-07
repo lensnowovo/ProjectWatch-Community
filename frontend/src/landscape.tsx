@@ -52,6 +52,8 @@ export function NewsView({ detail, financing }: { detail: ProjectDetail; financi
   const own = (filterKey ? (data ?? []).filter(i => watch || newsImportance(i) === "major") : allOwn).slice().sort(byNewest);
   const outlook = detail.brief?.outlook;
   const stale = detail.brief?.dependency?.status === "stale";
+  // Hybrid rounds publish a reviewed company summary page rather than a brief record.
+  const reading = detail.brief?.summary || detail.page_summaries?.brief?.text || "";
   const hasOutlook = !stale && !!outlook && ["opportunities", "threats", "verify"].some((k) => (outlook as Record<string, BriefEntry[] | undefined>)[k]?.length);
   const update = (changed: Item) => {
     const revise = (items: Item[]) => items.map(i => i.id === changed.id ? changed : i).filter(i => i.status !== "dismissed");
@@ -92,7 +94,7 @@ export function NewsView({ detail, financing }: { detail: ProjectDetail; financi
           <OutlookColumn title="机会" tone="up" entries={outlook?.opportunities} />
           <OutlookColumn title="威胁" tone="down" entries={outlook?.threats} />
           <OutlookColumn title="值得追问" tone="verify" entries={outlook?.verify} />
-        </div> : !stale && detail.brief?.summary ? <p className="side-text">{detail.brief.summary}</p>
+        </div> : !stale && reading ? <p className="side-text">{reading}</p>
           : <p className="muted small">{stale ? "资料或关系已更正，解读待更新。" : detail.brief ? "等待更新解读。" : "暂无本期解读，可先阅读已收录动态。"}</p>}
       </Block>
 
