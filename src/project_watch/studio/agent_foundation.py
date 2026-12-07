@@ -11,7 +11,7 @@ from project_watch.studio.agent_results import confirmed_public_batches
 PROJECT = 'agent_foundation:'
 RUN = 'agent_foundation_run:'
 DIRECTIONS = {
-    'company': '公司主体、主营业务、成立及重要里程碑',
+    'company': '公司主体、主营业务、成立时间与所在地、创始人与管理层、融资与股东、主要客户与应用及重要里程碑',
     'technology': '核心产品、技术路线及已公开的验证或交付进度',
     'competitor': '主要同类厂商或替代方案，以及可比较的维度',
     'chain': '上下游、客户或合作方，以及公开可证实的关系',

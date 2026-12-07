@@ -344,11 +344,14 @@ def projection(db, job, *, worker='running', at=None):
             update = execution.read_checkpoint('update_run_state_v1', db=db)
             page_result = execution.read_checkpoint('page-summary-v2:result', db=db)
             failures = execution.read_checkpoint('independent-step-failures-v1', db=db)
-            if (publication and publication.get('status') == 'partial') or (
+            # A job that published every planned page and judgment is not "unfinished" because an
+            # inner step dropped one item or left one excerpt unread.
+            complete = bool(analysis_result and analysis_result.get('status') == 'complete')
+            if failures or (not complete and ((publication and publication.get('status') == 'partial') or (
                     analysis_publication and analysis_publication.get('status') == 'partial') or (
                     analysis_result and analysis_result.get('status') in ('partial', 'failed', 'waiting_for_model')) or (
                     update and update.get('phases', {}).get('analysis', {}).get('status') == 'partial') or (
-                    page_result and page_result.get('status') == 'partial') or failures:
+                    page_result and page_result.get('status') == 'partial'))):
                 state, label = 'partial', '材料已保存，部分分析未完成'
             if execution.read_checkpoint('input_superseded_v1', db=db):
                 state, label = 'done', '资料已更新，改由新任务按当前资料整理'

@@ -189,7 +189,9 @@ def auto_prompt(project_id, project_name, server_name, *, collect_only=False, fo
     analysis = ('4. 写回新闻与来源；留给已授权的模型生成摘要和分项判断。每条重要动态至少附一条已实际阅读的公开原文、'
                 '逐字摘录、URL、发布日期和真实 read_scope。text 只写摘录，不能写你自己的总结。'
                 '搜索摘要标为 summary，只能搜索到摘要就不要标成正文。保留事件日期与报道日期的区别。'
-                '只补有出处的产业链关系，不提交 brief、company、pages 或 deep。\n'
+                '只补有出处的产业链关系，不提交 brief、company、pages 或 deep。'
+                '公司档案的基础资料（成立时间与所在地、创始人与管理层、融资与股东、主要客户与应用）如在已读原文中出现且未保存过，'
+                '用 background（direction=company）补存逐字原文，不限窗口期。\n'
                 if collect_only else
                 '4. 用同批已读资料提交 brief、company、pages、deep 和 relations。'
                 'brief.summary.text 只写两三句公司结论与意义。搜索次数、打开尝试、失败、过程描述和覆盖说明只写 research_notes。'

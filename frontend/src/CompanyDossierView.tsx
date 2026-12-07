@@ -33,6 +33,11 @@ function EntryList({entries, onOpen, limit=4, sectionTitle}: {entries:DossierEnt
     {entries.length>limit && <button className="link small cd-more" onClick={()=>setAll(!all)} aria-expanded={all}>{all?'收起':`展开另外 ${entries.length-limit} 条`}</button>}</>;
 }
 
+/** A cited public-profile fact fills an identity field the project record leaves empty. */
+function publicFact(detail: ProjectDetail, kind: string): string {
+  return (detail.public_profile?.facts ?? []).find(f => f.kind === kind && f.text?.trim())?.text.trim() ?? '';
+}
+
 const CHAPTERS = [
   ['intro','公司简介'], ['business','业务与产品'], ['customers','客户与应用'], ['team','核心团队'],
   ['capital','融资与股东'], ['history','发展历程'], ['registry','工商信息'],
@@ -63,7 +68,7 @@ export function DossierOverview({detail, sources, registry, children, arrivals=[
     <nav className="cd-index" aria-label="公司概览章节">{CHAPTERS.map(([id,title])=><a key={id} href={`#dossier-${id}`}>{title}</a>)}</nav>
     <Chapter id="intro" title="公司简介" note="公司档案">
       {summary || intro ? <p className="cd-introduction">{summary || intro}</p> : <p className="cd-empty">尚未取得公司介绍。补充公司资料后将在这里展示。</p>}
-      <dl className="cd-identity">{[['公司名称',detail.project.legal_name || detail.project.name],['行业 / 赛道',detail.project.industry],['成立时间',detail.project.founded],['所在地',detail.project.location]].map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value || '尚未取得'}</dd></div>)}</dl>
+      <dl className="cd-identity">{[['公司名称',detail.project.legal_name || detail.project.name],['行业 / 赛道',detail.project.industry],['成立时间',detail.project.founded || publicFact(detail,'founded')],['所在地',detail.project.location || publicFact(detail,'location')]].map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value || '尚未取得'}</dd></div>)}</dl>
     </Chapter>
     {CHAPTERS.slice(1,5).map(([id,title])=>{
       const rows=group(id as DossierGroup);
