@@ -205,3 +205,14 @@ def test_a_conflict_names_only_studios_own_fixed_reason():
     assert all('secret-ish' not in m for m in messages)
     assert messages[1] == messages[2] == 'Studio returned HTTP 409; read current state or check project grant'
     assert messages[3] == 'Studio returned HTTP 403; read current state or check project grant'
+
+
+def test_scope_axis_choices_are_published_in_the_tool_schema_and_match_the_plan():
+    from typing import get_args
+
+    from project_watch.studio.agent_contracts import SCOPE_AXIS, ScopeFields
+    from project_watch.studio.monitoring_plan import AXES
+
+    assert set(get_args(SCOPE_AXIS)) == set(AXES)
+    # A live round sent axis "competitor" and got a bare 422; the schema now names the choices.
+    assert set(ScopeFields.model_json_schema()['properties']['axis']['enum']) == set(AXES)

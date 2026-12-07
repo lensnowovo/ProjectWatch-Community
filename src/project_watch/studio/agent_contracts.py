@@ -42,11 +42,16 @@ class TextSubmission(SourceAuthorization):
     text: str = Field(min_length=1, max_length=100000)
 
 
+SCOPE_AXIS = Literal['asset', 'operations', 'peers', 'alternatives', 'customer', 'partners', 'market', 'science',
+                     'rules', 'self', 'demand', 'competition', 'technology', 'commercial', 'supply', 'capital']
+
+
 class ScopeFields(BaseModel):
     model_config = ConfigDict(extra='forbid')
     text: str = Field(min_length=2, max_length=200)
     queries: list[str] = Field(default_factory=list, max_length=4)
-    axis: str = Field(default='asset', max_length=40)
+    # Listed so the tool schema shows the allowed values; equal to monitoring_plan.AXES.
+    axis: SCOPE_AXIS = 'asset'
     reason: str = Field(default='', max_length=600)
     criteria: str = Field(default='', max_length=600)
     exit_rule: str = Field(default='', max_length=600)
