@@ -115,12 +115,13 @@ def cut_stream(transport):
 
 def check(db, job, kind, call_key, provider_hash):
     """Inside JobExecution.call's admission transaction, before the started row."""
-    from project_watch.studio.agent_analysis import dispatch_allowed, is_job
+    from project_watch.studio.agent_analysis import dispatch_allowed, is_job, stable_reads_allowed
 
     project = db.execute('SELECT status,consent_at FROM studio_projects WHERE project_id=?',
                          (job['project_id'],)).fetchone()
     hybrid = is_job(job)
-    if hybrid and (kind != 'model' or not dispatch_allowed(db, job)):
+    if hybrid and not (dispatch_allowed(db, job) if kind == 'model'
+                       else kind in ('open_data', 'site') and stable_reads_allowed(db, job)):
         raise NotSent('project_not_consented')
     if not project or (project['status'] == 'paused' and job['kind'] != 'internal' and not hybrid):
         # The owner's own uploaded documents keep being read while public monitoring is paused.

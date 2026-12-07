@@ -24,6 +24,9 @@ def public_read_request(method, url, headers, body):
             'searchkey', 'sdate', 'edate', 'isfulltext', 'sortName', 'sortType', 'pageNum', 'pageSize'},
     }
     parameters = contracts.get((endpoint.hostname, endpoint.path))
+    if endpoint.hostname == 'static.cninfo.com.cn' and re.fullmatch(
+            r'/finalpage/\d{4}-\d{2}-\d{2}/\d{1,20}\.(?:PDF|pdf)', endpoint.path):
+        parameters = set()  # an announcement PDF named by the search endpoint
     if endpoint.hostname == 'patents.google.com' and re.fullmatch(r'/patent/[A-Z]{2}[0-9]{4,14}[A-Z][0-9]{0,2}/en', endpoint.path):
         parameters = set()
     return (method == 'GET' and body is None and endpoint.scheme == 'https' and not endpoint.fragment
@@ -139,7 +142,7 @@ def clinical_page(http, query, *, mode='sponsor', cursor=None, per_page=20):
             'coverage_kind': 'structured_pages', 'per_request_limit': per_page}
 
 
-def cninfo_page(http, query, *, page=1, per_page=20, start=None, end=None):
+def cninfo_page(http, query, *, page=1, per_page=20, start=None, end=None, sort='pubdate'):
     """Existing announcement endpoint; missing totals are explicitly incomplete."""
     if not isinstance(query, str) or not query.strip() or type(page) is not int or page < 1:
         raise ValueError('invalid announcement scope')
@@ -152,7 +155,7 @@ def cninfo_page(http, query, *, page=1, per_page=20, start=None, end=None):
         raise ValueError('invalid announcement window')
     url = 'https://www.cninfo.com.cn/new/fulltextSearch/full?' + urlencode({
         'searchkey': query, 'sdate': start or '', 'edate': end or '', 'isfulltext': 'true',
-        'sortName': 'pubdate', 'sortType': 'desc', 'pageNum': page, 'pageSize': per_page})
+        'sortName': sort, 'sortType': 'desc', 'pageNum': page, 'pageSize': per_page})
     data = http.get_json(url, headers={'Accept': 'application/json',
                                      'Referer': 'https://www.cninfo.com.cn/new/fulltextSearch'})
     # This endpoint encodes an explicit zero-result response with null rows.
