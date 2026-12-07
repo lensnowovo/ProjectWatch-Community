@@ -598,6 +598,7 @@ def test_the_company_profile_is_built_from_the_jobs_admitted_excerpts(tmp_path):
              'refs': [{'ref': 'P1', 'quote': '成立于2020年'}]},
             {'kind': 'business', 'label': '主营业务', 'text': '主营合成细胞检测产品',
              'refs': [{'ref': 'P1', 'quote': '主营合成细胞检测产品'}]},
+            {'kind': 'location', 'label': '总部', 'text': '总部位于杭州', 'refs': [{'ref': 'P1', 'quote': '总部位于杭州'}]},
             {'kind': 'person', 'label': '某人', 'text': '创始人为某人', 'refs': [{'ref': 'P1', 'quote': '创始人为某人'}]}]}
 
     checkpoints = {}
@@ -605,9 +606,9 @@ def test_the_company_profile_is_built_from_the_jobs_admitted_excerpts(tmp_path):
                                 checkpoint=checkpoints.__setitem__)
     llm = SimpleNamespace(ready=True, json=answer)
     outcome = agent_analysis.build_profile(pipeline, execution, llm, {'materials': materials})
-    assert outcome == {'status': 'partial', 'facts': 2, 'published': True}  # the unquoted founder is dropped
+    assert outcome == {'status': 'partial', 'facts': 3, 'published': True}  # the unquoted founder is dropped
     profile = store.get_public_profile(pid)
-    assert {f['kind'] for f in profile['facts']} == {'founded', 'business'}
+    assert {f['kind'] for f in profile['facts']} == {'founded', 'business', 'location'}
     assert all(r['evidence_version_id'] == eid for f in profile['facts'] for r in f['refs'])
     with closing(store._connect()) as db:
         assert db.execute('SELECT COUNT(*) FROM studio_evidence_versions').fetchone()[0] == versions  # no copies
@@ -615,16 +616,18 @@ def test_the_company_profile_is_built_from_the_jobs_admitted_excerpts(tmp_path):
     # A resumed job reuses its saved outcome and sends nothing.
     assert agent_analysis.build_profile(pipeline, execution, llm, {'materials': materials}) == outcome
     assert len(sent) == 1
-    # A later, thinner rebuild does not replace the current profile.
+    # A much thinner rebuild (under half the facts) does not replace the current profile.
     later = SimpleNamespace(job={'project_id': pid}, store=store, read_checkpoint={}.get, checkpoint=lambda *_: None)
     thin = SimpleNamespace(ready=True, json=lambda *_a, **_k: {'facts': [answer('', '')['facts'][0]]})
     kept = agent_analysis.build_profile(pipeline, later, thin, {'materials': materials})
-    assert kept['published'] is False and kept['kept_current'] == 2
-    assert len(store.get_public_profile(pid)['facts']) == 2
+    assert kept['published'] is False and kept['kept_current'] == 3
+    assert len(store.get_public_profile(pid)['facts']) == 3
 
 
-def test_a_question_whose_inputs_changed_does_not_fail_the_analysis():
+def test_a_question_whose_inputs_changed_does_not_fail_the_analysis(monkeypatch):
     from types import SimpleNamespace
+
+    monkeypatch.setattr(agent_analysis, 'settle_backfilled_hits', lambda *_args: None)
 
     def changed(*_args):
         raise ValueError('question input changed before commit')
@@ -661,6 +664,29 @@ def test_gaps_are_retried_a_bounded_number_of_times_and_never_borrow_peer_pages(
 
 @pytest.mark.parametrize('legal, short', [
     ('杭州德睿智药科技有限公司', '德睿智药'), ('奇异摩尔（衢州）集成电路股份有限公司', '奇异摩尔'),
-    ('北京无界进化科技有限公司', '无界进化'), ('无界进化', '无界进化'), ('科技有限公司', ''), ('', '')])
+    ('北京无界进化科技有限公司', '无界进化'), ('无界进化', '无界进化'), ('科技有限公司', ''), ('', ''),
+    ('北京银行股份有限公司', ''), ('深圳机器人科技有限公司', ''), ('苏州工业园区生物医药发展有限公司', ''),
+    ('上海医药集团股份有限公司', ''), ('华为技术有限公司', '')])
 def test_profile_sources_match_the_trade_name_the_excerpts_use(legal, short):
     assert agent_analysis.trade_name(legal) == short
+
+
+def test_routing_old_news_to_questions_neither_alerts_nor_reads_as_recent(tmp_path):
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store = app.state.studio_store
+    with closing(store._connect()) as db, db:
+        db.execute('PRAGMA foreign_keys=OFF')
+        db.execute("INSERT INTO studio_watchpoints(id,project_id,text,label,queries,criteria,created_at) "
+                   "VALUES ('w1',?,'q','q','[]','','2026-01-01')", (pid,))
+        for item, published in (('old', '2026-01-05'), ('new', '2026-12-06')):
+            db.execute("INSERT INTO studio_items(id,project_id,key,category,title,url,source,snippet,published_at,"
+                       "collected_at) VALUES (?,?,?,'company','t','https://e.example','s','',?,?)",
+                       (item, pid, item, published, published))
+            db.execute("INSERT INTO studio_watch_hits(watch_id,item_id,created_at) VALUES ('w1',?,?)",
+                       (item, '2026-12-07T00:00:01+00:00'))
+    agent_analysis.settle_backfilled_hits(store, pid, ['w1'], '2026-12-07T00:00:00+00:00')
+    with closing(store._connect()) as db:
+        rows = dict((r[0], (r[1], r[2])) for r in db.execute(
+            "SELECT item_id,created_at,notified_at FROM studio_watch_hits WHERE watch_id='w1'"))
+    assert rows['old'][0] == '2026-01-05' and rows['old'][1]  # dated by the news, already notified
+    assert rows['new'] == ('2026-12-07T00:00:01+00:00', None)  # recent news still alerts

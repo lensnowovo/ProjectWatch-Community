@@ -291,6 +291,26 @@ def run(pipeline, execution):
             **({'profile': profile} if profile is not None else {})}
 
 
+BACKFILL_DAYS = 7
+
+
+def settle_backfilled_hits(store, pid, watches, started):
+    """Hits just routed for older news carry the news date and count as already notified.
+
+    Codex news was never routed on write, so the first routing finds months of events; stamped
+    now, they would fire a burst of alerts and read as fresh hits.
+    """
+    marks = ','.join('?' * len(watches))
+    with closing(store._connect()) as db, db:
+        db.execute(f'''UPDATE studio_watch_hits AS h SET notified_at=?, created_at=(
+                SELECT coalesce(e.event_at, i.published_at, e.created_at) FROM studio_items i
+                LEFT JOIN studio_events e ON e.id=i.event_id WHERE i.id=h.item_id)
+            WHERE h.watch_id IN ({marks}) AND h.created_at>=? AND h.notified_at IS NULL AND EXISTS (
+                SELECT 1 FROM studio_items i LEFT JOIN studio_events e ON e.id=i.event_id WHERE i.id=h.item_id
+                AND julianday(coalesce(e.event_at, i.published_at, e.created_at)) < julianday(?) - ?)''',
+                   (started, *watches, started, started, BACKFILL_DAYS))
+
+
 def assess_questions(pipeline, execution, advisor, llm):
     """Optional: a question whose inputs changed meanwhile waits for the next round, not the job."""
     pid = execution.job['project_id']
@@ -299,7 +319,10 @@ def assess_questions(pipeline, execution, advisor, llm):
         # Codex news is never routed to questions on write; without hits every question stayed open.
         watches = [w['id'] for w in pipeline.questions.monitor.watchpoints(pid)
                    if w.get('status') != 'retired' and w.get('scope_kind') != 'relation']
+        started = now()
         routed = pipeline.questions.route_existing_events(pid, watches) if watches else 0
+        if routed:
+            settle_backfilled_hits(execution.store, pid, watches, started)
         return {'routed': routed,
                 'written': pipeline.questions.assess(advisor, llm, pid, execution.store.get_project(pid) or {})}
     except ValueError as exc:
@@ -314,6 +337,8 @@ _REGION = re.compile(r'^(?:北京|上海|天津|重庆|河北|山西|辽宁|吉�
 _SUFFIX = re.compile(r'(?:股份)?有限(?:责任)?公司$|集团$')
 _TRADE = re.compile(r'(?:科技|生物|医药|技术|信息|智能|网络|电子|集成电路|设计|健康|制药|新材料|软件|数据|半导体|'
                     r'实业|控股|研发|工程|材料|能源|装备|系统|通信|光电|微电子|医疗|器械|发展)$')
+_GENERIC = re.compile(r'(?:机器人|云计算|人工智能|大数据|物联网|芯片|集团|产业|工业|园区|高新|大学|学院|研究院|银行|证券|'
+                      r'保险|航空|啤酒|中科|中国|国际|科学|创新|投资|资本|新能源|汽车|电池|光伏|药业|生命|基因|细胞)')
 
 
 def trade_name(legal_name):
@@ -323,14 +348,16 @@ def trade_name(legal_name):
     dropped eleven of sixteen of them from a live profile.
     """
     name = re.sub(r'[（(][^）)]*[）)]', '', (legal_name or '').strip())
-    name = _SUFFIX.sub('', name)
+    while _SUFFIX.search(name):
+        name = _SUFFIX.sub('', name)
     name = _REGION.sub('', name)
     while True:
         shorter = _TRADE.sub('', name)
         if shorter == name or len(shorter) < 2:
             break
         name = shorter
-    return name if len(name) >= 2 and not _TRADE.fullmatch(name) else ''
+    # Short or generic words ('银行', '机器人', '工业园区') would admit other companies' excerpts.
+    return name if len(name) >= 3 and not _TRADE.fullmatch(name) and not _GENERIC.search(name) else ''
 
 
 def profile_hits(store, pid, materials):
@@ -380,9 +407,9 @@ def build_profile(pipeline, execution, llm, context):
     result = build_public_profile(project, SimpleNamespace(has_search=False), llm, hits, evidence=pipeline.evidence,
                                   keep_order=True)
     current = execution.store.get_public_profile(pid) or {}
-    smaller = (len(result['facts']) < len(current.get('facts') or ())
+    smaller = (len(result['facts']) * 2 < len(current.get('facts') or ())
                and (current.get('dependency') or {}).get('status') == 'current')
-    # A thinner rebuild never replaces a current, richer profile (it is kept until its sources change).
+    # A much thinner rebuild (under half the facts) does not replace a current profile.
     published = bool(result['facts']) and not smaller and pipeline.publish_public_profile(pid, result, enqueue_brief=False)
     outcome = {'status': result['outcome']['status'], 'facts': len(result['facts']), 'published': bool(published),
                **({'kept_current': len(current['facts'])} if smaller else {})}
