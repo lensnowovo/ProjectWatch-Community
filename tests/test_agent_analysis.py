@@ -616,12 +616,14 @@ def test_the_company_profile_is_built_from_the_jobs_admitted_excerpts(tmp_path):
     # A resumed job reuses its saved outcome and sends nothing.
     assert agent_analysis.build_profile(pipeline, execution, llm, {'materials': materials}) == outcome
     assert len(sent) == 1
-    # A much thinner rebuild (under half the facts) does not replace the current profile.
+    # A rebuild that only found the founding date keeps the other kinds from the current profile.
     later = SimpleNamespace(job={'project_id': pid}, store=store, read_checkpoint={}.get, checkpoint=lambda *_: None)
     thin = SimpleNamespace(ready=True, json=lambda *_a, **_k: {'facts': [answer('', '')['facts'][0]]})
-    kept = agent_analysis.build_profile(pipeline, later, thin, {'materials': materials})
-    assert kept['published'] is False and kept['kept_current'] == 3
-    assert len(store.get_public_profile(pid)['facts']) == 3
+    merged = agent_analysis.build_profile(pipeline, later, thin, {'materials': materials})
+    assert merged['published'] is True and merged['facts'] == 3
+    profile = store.get_public_profile(pid)
+    assert {f['kind'] for f in profile['facts']} == {'founded', 'business', 'location'}
+    assert profile['dependency']['status'] == 'current' and eid in profile['evidence_ids']
 
 
 def test_a_question_whose_inputs_changed_does_not_fail_the_analysis(monkeypatch):

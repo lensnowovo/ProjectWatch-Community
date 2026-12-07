@@ -407,8 +407,18 @@ def build_profile(pipeline, execution, llm, context):
     result = build_public_profile(project, SimpleNamespace(has_search=False), llm, hits, evidence=pipeline.evidence,
                                   keep_order=True)
     current = execution.store.get_public_profile(pid) or {}
-    smaller = (len(result['facts']) * 2 < len(current.get('facts') or ())
-               and (current.get('dependency') or {}).get('status') == 'current')
+    valid = (current.get('dependency') or {}).get('status') == 'current'
+    if valid and result['facts']:
+        # Kinds this rebuild did not find (financing, team) stay from the current profile: a live
+        # rebuild from newer excerpts dropped a company's two financing facts.
+        found = {fact['kind'] for fact in result['facts']}
+        kept = [fact for fact in current.get('facts') or () if fact.get('kind') not in found]
+        if kept:
+            result = {**result, 'facts': result['facts'] + kept, 'evidence_ids': sorted(
+                set(result.get('evidence_ids') or ())
+                | {ref['evidence_version_id'] for fact in kept for ref in fact.get('refs') or ()
+                   if ref.get('evidence_version_id')})}
+    smaller = valid and len(result['facts']) * 2 < len(current.get('facts') or ())
     # A much thinner rebuild (under half the facts) does not replace a current profile.
     published = bool(result['facts']) and not smaller and pipeline.publish_public_profile(pid, result, enqueue_brief=False)
     outcome = {'status': result['outcome']['status'], 'facts': len(result['facts']), 'published': bool(published),
