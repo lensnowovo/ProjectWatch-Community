@@ -510,6 +510,93 @@ def test_an_opening_rejected_in_review_is_rewritten_once_from_verified_details(p
     assert [r['text'] for r in head['raw']['sentences']] == ['重写：合成试验仍在招募。'] and head['raw']['details']
 
 
+def test_verified_facts_that_only_leaned_on_a_failed_opening_inform_the_rewrite(project, monkeypatch):
+    # A live brief lost its financing and revenue facts: the first sentence failed, and the
+    # verified second sentence and details referred back to it, so the rewrite had almost nothing.
+    project.add(2)
+    plain, base = project.respond, project._reviewer
+    repairs = []
+
+    def respond(system, user, **kwargs):
+        if '为某一页重写开篇正文' in system:
+            payload = json.loads(user)
+            repairs.append((system, payload))
+            ref = payload['context_facts'][0]['refs'][0]
+            return {'sentences': [dict(text='重写：合成公司试验仍在招募。', refs=[ref])]}
+        return plain(system, user, **kwargs)
+
+    def reviewer(*args):
+        review = base(*args)
+
+        def strict(system, payload):
+            response = review(system, payload)
+            for check in response.get('checks', []):
+                text = payload['fields'].get(check['field'], '')
+                if text.startswith('重写'):
+                    check['inference'] = 'direct'
+                elif check['field'].endswith('sentences.0.summary'):
+                    check.update(status='insufficient', evidence=[])
+                else:
+                    check.update(inference='direct', standalone=False)  # verified, but leans on sentence 0
+            return response
+        strict.prepare = review.prepare
+        return strict
+    monkeypatch.setattr(project.pipeline, 'tools', lambda **kw: (None, None, SimpleNamespace(json=respond), None))
+    monkeypatch.setattr(pages.analyze_job, '_reviewer', reviewer)
+    execution, result, _ = project.summarize()
+    assert execution.read_checkpoint(pages.EXECUTION_PROTOCOL)['context_repair'] is True
+    [(system, payload)] = repairs
+    assert payload['facts'] == [] and payload['company']['name']
+    assert payload['context_facts'][0]['text'] == '研究处于入组阶段。'
+    assert pd.CONTEXT_REPAIR in system
+    assert result['pages']['trials'] == 'repaired_approved' and result['published'] == ['trials']
+    head = project.summary_head()
+    assert [r['text'] for r in head['raw']['sentences']] == ['重写：合成公司试验仍在招募。']
+    assert head['raw']['details'] == []  # facts that needed context are not republished as details
+
+
+def test_a_job_started_before_context_repair_rewrites_from_verified_details_only(project, monkeypatch):
+    project.add(2)
+    plain, base = project.respond, project._reviewer
+    repairs = []
+
+    def respond(system, user, **kwargs):
+        if '为某一页重写开篇正文' in system:
+            payload = json.loads(user)
+            repairs.append((system, payload))
+            return {'sentences': [dict(text='重写：合成试验仍在招募。', refs=payload['facts'][0]['refs'])]}
+        return plain(system, user, **kwargs)
+
+    def reviewer(*args):
+        review = base(*args)
+
+        def strict(system, payload):
+            response = review(system, payload)
+            for check in response.get('checks', []):
+                text = payload['fields'].get(check['field'], '')
+                if text.startswith('重写') or '.details.' in check['field']:
+                    check['inference'] = 'direct'  # details stay standalone and verified
+                elif check['field'].endswith('sentences.0.summary'):
+                    check.update(status='insufficient', evidence=[])
+                else:
+                    check.update(inference='direct', standalone=False)
+            return response
+        strict.prepare = review.prepare
+        return strict
+    monkeypatch.setattr(project.pipeline, 'tools', lambda **kw: (None, None, SimpleNamespace(json=respond), None))
+    monkeypatch.setattr(pages.analyze_job, '_reviewer', reviewer)
+    job = legacy_job(project.store, project.pid, 'page_summary', status='running', input_version='analyze:x')
+    execution = JobExecution(project.store, job)
+    # The protocol an existing job froze before this change: no context_repair flag.
+    execution.checkpoint(pages.EXECUTION_PROTOCOL, {
+        'version': 1, 'binding': project.pipeline.model_binding(), 'peer_scope': False, 'dated_claims': True,
+        'competition_editorial': 3, 'company_reading': True, 'brief_progress': 2})
+    result = pages.run(project.pipeline, execution)
+    [(system, payload)] = repairs
+    assert pd.CONTEXT_REPAIR not in system and set(payload) == {'page_contract', 'facts'}
+    assert payload['facts'] and result['pages']['trials'] == 'repaired_approved'
+
+
 def test_a_newer_fact_state_that_does_not_match_is_not_skipped_for_an_older_one(project, monkeypatch):
     project.add(2)
     first, _, _ = project.summarize()

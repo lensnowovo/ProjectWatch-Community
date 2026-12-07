@@ -127,17 +127,26 @@ COMPETITION_REPAIR_SYSTEM = '''你用已经核验的 facts 写给投资人看的
 {"sentences":[{"text":"对公司的影响","refs":["S1"]},{"text":"具体事件","refs":["S1"]}]}。'''
 
 
+CONTEXT_REPAIR = ('\ncontext_facts 也已核实，但原文依赖其他句子的主语或前提。可以用 company 补出主语，'
+                  '只写 context_facts 明确写出的内容；指代对象不明的部分省略。')
+
+
 def repair(execution, llm, page, contract, details, sources, validate, *, competition_company=None, retained_details=(),
-           direct_impact=False):
+           direct_impact=False, context=(), company=None):
     """An opening written once from the details that passed review, when no opening sentence did.
 
     Live pages had verified details but every opening sentence rejected (stitched or inferred), so
     nothing was published. The rewrite is reviewed again with the whole evidence like any candidate.
     Returns the candidate, or None when the request gave nothing usable.
     """
-    allowed = sd._cited(details)
+    allowed = sd._cited([*details, *context])
     payload = dict(page_contract=contract, facts=[dict(text=d['text'], refs=d['refs']) for d in details])
     prompt, identity = REPAIR_SYSTEM, [page, details]
+    if context:
+        # Only the rewrite reads these; the candidate keeps verified details only.
+        payload.update(context_facts=[dict(text=d['text'], refs=d['refs']) for d in context], company=company)
+        prompt += CONTEXT_REPAIR
+        identity = [page, details, payload['context_facts'], company]
     display_details = list(details)
     if competition_company is not None:
         prompt = COMPETITION_REPAIR_SYSTEM

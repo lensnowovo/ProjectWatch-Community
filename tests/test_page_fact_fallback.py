@@ -77,3 +77,46 @@ def test_a_standalone_detail_can_open_the_page_and_is_not_repeated():
                                              fact_fallback=True)
     texts = [s['text'] for s in outcome['selected']['sentences']] + [d['text'] for d in outcome['selected']['details']]
     assert outcome['status'] == 'approved' and texts.count(DETAILS[0][0]) == 1
+
+
+def test_facts_dropped_only_for_missing_context_are_listed_for_a_rewrite():
+    answer = response()
+    answer['checks'][1].update(status='supported', inference='direct', standalone=False,
+                               evidence=[dict(ref='S1', quote=DETAILS[3][0])])
+    answer['checks'][3]['inference'] = 'partial'
+    outcome = page_summaries.reviewed_fields('overview', draft(), sources(), answer, {'issues': []},
+                                             context_repair=True)
+    assert outcome['status'] == 'rejected'
+    texts = [f['text'] for f in outcome['context_facts']]
+    assert OPENING[1] in texts and DETAILS[0][0] in texts
+    assert OPENING[0] not in texts and DETAILS[1][0] not in texts  # failed and partial facts stay out
+    assert 'context_facts' not in page_summaries.reviewed_fields('overview', draft(), sources(), answer,
+                                                                  {'issues': []})
+
+
+def test_an_approved_page_lists_no_context_facts():
+    outcome = review(fact_fallback=True, context_repair=True)
+    assert outcome['status'] == 'approved' and 'context_facts' not in outcome
+
+
+def dependent_answer():
+    answer = response()
+    for check in answer['checks'][2:]:
+        check['standalone'] = False
+    return answer
+
+
+def test_a_contradicted_fact_is_not_offered_to_a_rewrite():
+    contradiction = {'field': 'overview.details.0.text', 'code': 'contradicted', 'reason': 'counter source'}
+    outcome = page_summaries.reviewed_fields('overview', draft(), sources(), dependent_answer(),
+                                             {'issues': [contradiction]}, context_repair=True)
+    texts = [f['text'] for f in outcome['context_facts']]
+    assert DETAILS[0][0] not in texts and DETAILS[1][0] in texts
+
+
+def test_a_fact_whose_quote_is_from_another_source_is_not_offered_to_a_rewrite():
+    answer = dependent_answer()
+    answer['checks'][2]['evidence'] = [dict(ref='S3', quote=DETAILS[1][0])]  # cites S2, quotes S3
+    outcome = page_summaries.reviewed_fields('overview', draft(), sources(), answer, {'issues': []},
+                                             context_repair=True)
+    assert DETAILS[0][0] not in [f['text'] for f in outcome['context_facts']]

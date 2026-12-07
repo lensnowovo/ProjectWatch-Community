@@ -193,8 +193,13 @@ def _fact_fallback(selected, issues, orphans):
     return True
 
 
-def reviewed_fields(page, value, sources, response, counter, *, competition_editorial=False, fact_fallback=False):
-    """Select exact reviewed text only. Keep original field paths in the receipt."""
+def reviewed_fields(page, value, sources, response, counter, *, competition_editorial=False, fact_fallback=False,
+                    context_repair=False):
+    """Select exact reviewed text only. Keep original field paths in the receipt.
+
+    With ``context_repair``, a rejected outcome also lists ``context_facts``: fields verified
+    directly that were dropped only because they lean on a removed sentence. A rewrite may use them.
+    """
     rows = validate(page, value, sources)
     details = value.get('details', [])
     fields = {f'{page}.{group}.{i}.{suffix}': row
@@ -209,7 +214,7 @@ def reviewed_fields(page, value, sources, response, counter, *, competition_edit
     selected = {'status': 'ready', 'sentences': [], 'details': []}
     editorial = competition_editorial and page == 'competition'
     fact_first = editorial and competition_editorial >= 2
-    lead, repair_basis, orphans = False, [], []
+    lead, repair_basis, orphans, context_facts = False, [], [], []
     removed = set()  # sources cited by opening sentences that were not selected
     for field, row in fields.items():
         check = checks[field]
@@ -222,6 +227,10 @@ def reviewed_fields(page, value, sources, response, counter, *, competition_edit
                 or (opening and competition_editorial >= 3 and check.get('inference') != 'direct')
                 or (opening and not fact_first and check.get('impact_first') is not True)):
             issues.append({'field': field, 'code': 'summary_not_supported'})
+            if (context_repair and not editorial and field not in blocked and check['status'] == 'supported'
+                    and check.get('inference') == 'direct' and check.get('standalone') is False
+                    and set(refs).intersection(row['refs'])):
+                context_facts.append(dict(text=row['text'], refs=refs))  # verified; only its subject is elsewhere
             if group == 'sentences':
                 removed.update(row['refs'])
             continue
@@ -232,6 +241,8 @@ def reviewed_fields(page, value, sources, response, counter, *, competition_edit
                 len(selected['sentences']) < int(field.split('.')[2]) if group == 'sentences'
                 else not selected['sentences'] or removed.intersection(row['refs'])):
             issues.append({'field': field, 'code': 'missing_context'})
+            if context_repair and not editorial and check.get('inference') == 'direct':
+                context_facts.append(dict(text=row['text'], refs=refs))
             if group == 'sentences':
                 removed.update(row['refs'])
             elif (fact_fallback and not editorial and check.get('inference') == 'direct'
@@ -270,7 +281,8 @@ def reviewed_fields(page, value, sources, response, counter, *, competition_edit
     return dict(status='approved' if approved else 'rejected', issues=issues,
                 **({'fact_fallback': True} if fallback else {}),
                 review=response, counter=counter, selected=selected, candidate_digest=digest(value),
-                **({'repair_basis': repair_basis} if editorial and not approved else {}))
+                **({'repair_basis': repair_basis} if editorial and not approved else {}),
+                **({'context_facts': context_facts} if context_facts and not approved else {}))
 
 
 COMPETITION_EDITORIAL = (
@@ -386,6 +398,7 @@ class ClaimVerdicts:
         self.competition_editorial = protocol.get('competition_editorial', False)
         self.brief_progress = protocol.get('brief_progress', False)
         self.fact_fallback = bool(protocol.get('fact_fallback'))
+        self.context_repair = bool(protocol.get('context_repair'))
 
     def support(self, page, candidate, reviewer, payload):
         key = digest([page, candidate])
@@ -449,7 +462,8 @@ def grouped_outcomes(page, candidates, sources, reviewer, verdicts=None):
                 receipts.update(keys)
             outcome = reviewed_fields(page, candidate, sources, response,
                                       {'issues': issues, 'receipts': sorted(receipts)}, competition_editorial=editorial,
-                                      fact_fallback=fallback)
+                                      fact_fallback=fallback,
+                                      context_repair=verdicts is not None and verdicts.context_repair)
             yield candidate, outcome
             if outcome['status'] == 'approved':
                 return
@@ -809,6 +823,11 @@ def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=No
                                                      # opening sentences all failed review.
                                                      **({'fact_fallback': True} if (
                                                          analysis_protocol.get('fact_fallback') if shared_llm is not None
+                                                         else fresh) else {}),
+                                                     # From 2026-12-07: facts dropped only for missing
+                                                     # context may inform that rewrite.
+                                                     **({'context_repair': True} if (
+                                                         analysis_protocol.get('context_repair') if shared_llm is not None
                                                          else fresh) else {})})
     from project_watch.studio.review_source_traversal import freeze_scope
     freeze_scope(execution)
@@ -1043,7 +1062,7 @@ def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=No
                     outcomes[page] = 'no_material'
                     continue
                 try:
-                    verified, verified_details = [], []
+                    verified, verified_details, context_facts = [], [], []
                     for candidate, outcome, reviewed in candidate_reviews(execution, context, page, candidates,
                                                                           sources, reviewer, protocol['binding'], guard,
                                                                           verdicts):
@@ -1054,6 +1073,7 @@ def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=No
                         if not verified and basis and competition_editorial >= 2 and page == 'competition':
                             verified_details = (outcome.get('selected') or {}).get('details', [])
                         verified = verified or basis or []
+                        context_facts = context_facts or outcome.get('context_facts') or []
                         guard()
                         accepted = publish(execution, context, page, candidate, sources, outcome,
                                            extra={'pool': pools[page]} if page in pools else None)
@@ -1063,13 +1083,19 @@ def run(pipeline, execution, *, targets=None, shared_context=None, shared_llm=No
                             execution.yield_if_due()
                         if accepted:
                             break
-                    if extracting and outcomes[page] == 'rejected' and verified:
+                    if extracting and outcomes[page] == 'rejected' and (verified or context_facts):
                         # Every opening sentence failed but details passed: write the opening once
-                        # from those details and review it again in full.
+                        # from those details and review it again in full. Verified facts that only
+                        # leaned on a failed sentence (a live brief lost its financing and revenue
+                        # facts behind one rejected product sentence) inform the rewrite too.
                         guard()
                         extra = (dict(competition_company=company, retained_details=verified_details,
                                       direct_impact=competition_editorial >= 3)
                                  if competition_editorial >= 2 and page == 'competition' else {})
+                        if context_facts and not extra:
+                            extra = dict(context=[f for f in context_facts
+                                                  if all(f['text'] != d['text'] for d in verified)],
+                                         company=company)
                         repaired = page_drafting.repair(execution, llm, page, contracts[page], verified, sources,
                                                         validate, **extra)
                         if repaired is not None:
