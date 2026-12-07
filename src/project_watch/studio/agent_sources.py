@@ -13,7 +13,6 @@ import difflib
 import json
 import re
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 from project_watch.studio.monitoring_contracts import EvidenceInput, EvidencePart
@@ -22,7 +21,6 @@ from project_watch.studio.store import digest, now
 
 CHECKPOINT = 'agent-stable-sources-v1'
 FILING_READS = 6  # new announcement PDFs read per round
-FILING_DAYS = 365
 SITE_CHARS = 6000
 SITE_SAME = 0.9  # a page whose lines are at least this similar keeps its saved version
 NO_MENTION = 'agent-filing-no-mention:'
@@ -70,19 +68,20 @@ def filings(pipeline, execution, http, project, names):
     from project_watch.studio.pipeline import FILING_HOST, filing_passages
 
     pid = project['id']
-    end = datetime.now(UTC).date()
-    start = (end - timedelta(days=FILING_DAYS)).isoformat()
     hits, errors = {}, []
     for query in names[:2]:
         try:
-            page = cninfo_page(http, query, start=start, end=end.isoformat())
+            # Full-text search splits the query into words (a name matched hundreds of filings about
+            # other companies); relevance order surfaces exact mentions, and only those are kept.
+            page = cninfo_page(http, query, per_page=30, sort='nothing')
         except Exception as exc:
             if _passes(exc):
                 raise
             errors.append(getattr(exc, 'code', type(exc).__name__))
             continue
         for item in page['items']:
-            hits.setdefault(item['extra']['source_identity'], item)
+            if any(name in f"{item.get('title') or ''} {item.get('snippet') or ''}" for name in names):
+                hits.setdefault(item['extra']['source_identity'], item)
     missed = set(json.loads(execution.store.get_state(NO_MENTION + pid) or '[]'))
     saved, read = [], 0
     for identity, item in sorted(hits.items(), key=lambda kv: str(kv[1].get('published_at') or ''), reverse=True):

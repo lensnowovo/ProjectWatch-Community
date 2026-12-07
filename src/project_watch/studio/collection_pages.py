@@ -142,7 +142,7 @@ def clinical_page(http, query, *, mode='sponsor', cursor=None, per_page=20):
             'coverage_kind': 'structured_pages', 'per_request_limit': per_page}
 
 
-def cninfo_page(http, query, *, page=1, per_page=20, start=None, end=None):
+def cninfo_page(http, query, *, page=1, per_page=20, start=None, end=None, sort='pubdate'):
     """Existing announcement endpoint; missing totals are explicitly incomplete."""
     if not isinstance(query, str) or not query.strip() or type(page) is not int or page < 1:
         raise ValueError('invalid announcement scope')
@@ -155,7 +155,7 @@ def cninfo_page(http, query, *, page=1, per_page=20, start=None, end=None):
         raise ValueError('invalid announcement window')
     url = 'https://www.cninfo.com.cn/new/fulltextSearch/full?' + urlencode({
         'searchkey': query, 'sdate': start or '', 'edate': end or '', 'isfulltext': 'true',
-        'sortName': 'pubdate', 'sortType': 'desc', 'pageNum': page, 'pageSize': per_page})
+        'sortName': sort, 'sortType': 'desc', 'pageNum': page, 'pageSize': per_page})
     data = http.get_json(url, headers={'Accept': 'application/json',
                                      'Referer': 'https://www.cninfo.com.cn/new/fulltextSearch'})
     # This endpoint encodes an explicit zero-result response with null rows.

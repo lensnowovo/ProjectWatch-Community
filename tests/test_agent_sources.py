@@ -51,13 +51,16 @@ def test_announcements_naming_the_company_are_saved_once_and_reused(tmp_path, mo
     store = app.state.studio_store
     monkeypatch.setattr('project_watch.studio.pipeline.filing_passages',
                         lambda pdf, names: f'[第1页] …{NAME} signed a supply agreement…' if NAME.encode() in pdf else '')
-    rows = [announcement(n) for n in range(1, 4)]
-    pdfs = {'1.PDF': b'%PDF ' + NAME.encode(), '2.PDF': b'%PDF unrelated', '3.PDF': b'not a pdf'}
+    # Full-text search also returns filings about other companies: those are never downloaded.
+    rows = [announcement(n) for n in range(1, 4)] + [announcement(9, names=False)]
+    pdfs = {'1.PDF': b'%PDF ' + NAME.encode(), '2.PDF': b'%PDF unrelated', '3.PDF': b'not a pdf',
+            '9.PDF': b'%PDF ' + NAME.encode()}
     sent = []
     execution = Execution(store, pid)
     project = store.get_project(pid)
     saved, outcome = agent_sources.filings(None, execution, cninfo(rows, pdfs, sent), project, [NAME])
     assert len(saved) == 1 and outcome == {'announcements': 3, 'read': 3, 'errors': []}
+    assert not any(url.endswith('/9.PDF') for url in sent)
     with store._connect() as db:
         record = json.loads(db.execute('SELECT record FROM studio_evidence_versions WHERE id=?',
                                        (saved[0],)).fetchone()[0])
