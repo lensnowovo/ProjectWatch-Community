@@ -515,6 +515,16 @@ class AgentRunner:
                 db.executemany('INSERT INTO studio_state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                                [(key, json.dumps(foundation)) for key in
                                 (agent_foundation.RUN + run_id, agent_foundation.PROJECT + project_id)])
+            if changed and status == 'done' and any(r.get('batch_id') for r in receipts):
+                # The round's instructions run every scope item's queries; a saved round counts as run.
+                # Without this every object read "never run" although Codex searched it each week.
+                project_id, started = db.execute('SELECT project_id,started_at FROM studio_agent_runs WHERE id=?',
+                                                 (run_id,)).fetchone()
+                # Only items Codex was shown (public), with queries, active and unchanged since the run began.
+                db.execute("UPDATE studio_watchpoints SET last_run_at=?, last_attempt_at=? WHERE project_id=? "
+                           "AND status IN ('active','trial') AND visibility='public' AND queries NOT IN ('','[]') "
+                           "AND created_at<=? AND coalesce(nullif(updated_at,''),created_at)<=?",
+                           (now(), now(), project_id, started or now(), started or now()))
             if changed and status == 'done' and review_binding and run_id not in self._stopping and not self._closing.is_set():
                 from project_watch.studio.agent_analysis import schedule
 

@@ -3,7 +3,7 @@
 import json
 from types import SimpleNamespace
 
-from test_agent_runs import setup
+from test_agent_runs import enable, setup
 
 from project_watch.feeds import FeedError
 from project_watch.studio import agent_sources
@@ -225,3 +225,77 @@ def test_a_homepage_saved_as_company_background_proposes_itself(tmp_path):
             'url': 'https://press.example/story', 'title': 'SynCel raises funds', 'published_at': None,
             'text': 'SynCel raised a round.'}, '')
     assert agent_sources.candidates(store, pid, [NAME]) == ['https://syncel.example/']
+
+
+def test_saved_announcements_appear_once_in_the_news_list_with_their_passage(tmp_path, monkeypatch):
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store = app.state.studio_store
+    monkeypatch.setattr('project_watch.studio.pipeline.filing_passages',
+                        lambda pdf, names: f'[第1页] …{NAME} signed a supply agreement…')
+    rows = [announcement(1), announcement(2), {**announcement(3), 'announcementTitle': f'关于与{NAME}签署合作协议的公告'}]
+    pdfs = {f'{n}.PDF': b'%PDF x' for n in (1, 2, 3)}
+    with store._connect() as db:  # Codex already reported the second announcement by its title
+        db.execute("INSERT INTO studio_items(id,project_id,key,category,title,url,source,snippet,collected_at) "
+                   "VALUES ('c1',?,'agent:c1','company','Listed Partner：Partner filing 2','https://x.example/2','媒体','',"
+                   "'2026-12-01')", (pid,))
+        # Another issuer's report with a generic title does not hide this one.
+        db.execute("INSERT INTO studio_items(id,project_id,key,category,title,url,source,snippet,collected_at) "
+                   "VALUES ('c2',?,'agent:c2','company','Other Issuer：Partner filing 1','https://x.example/1','媒体','',"
+                   "'2026-12-01')", (pid,))
+    execution = Execution(store, pid)
+    for _ in range(2):
+        agent_sources.filings(None, execution, cninfo(rows, pdfs, []), store.get_project(pid), [NAME])
+    with store._connect() as db:
+        items = db.execute("SELECT i.title,i.importance,e.importance,v.read_status FROM studio_items i "
+                           "JOIN studio_events e ON e.id=i.event_id JOIN studio_item_evidence v ON v.item_id=i.id "
+                           "WHERE i.project_id=? AND i.source='巨潮资讯' ORDER BY i.title", (pid,)).fetchall()
+    assert [(r[0], r[1]) for r in items] == [
+        ('Listed Partner：Partner filing 1', 'routine'),
+        (f'Listed Partner：关于与{NAME}签署合作协议的公告', 'notable')]
+    assert all(r[2] == r[1] and r[3] == 'agent_excerpt' for r in items)
+    with store._connect() as db:
+        summary = db.execute("SELECT e.summary FROM studio_events e JOIN studio_items i ON i.event_id=e.id "
+                             "WHERE i.source='巨潮资讯' LIMIT 1").fetchone()[0]
+    assert summary.startswith(NAME) and '[第' not in summary  # around the mention, without the page marker
+    long = 'x' * 500 + NAME + 'y' * 500
+    card = agent_sources._around(long, [NAME])
+    assert NAME in card and len(card) < 260 and card.startswith('…') and card.endswith('…')
+
+
+def test_a_later_codex_report_of_a_listed_announcement_joins_its_event(tmp_path, monkeypatch):
+    from datetime import date
+
+    from project_watch.studio import agent_results
+
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store = app.state.studio_store
+    monkeypatch.setattr('project_watch.studio.pipeline.filing_passages', lambda pdf, names: f'{NAME} passage')
+    agent_sources.filings(None, Execution(store, pid), cninfo([announcement(1)], {'1.PDF': b'%PDF x'}, []),
+                          store.get_project(pid), [NAME])
+    url = 'https://static.cninfo.com.cn/finalpage/2026-10-20/1.PDF'
+    news = SimpleNamespace(event_at=date(2026, 10, 20), refs=['S1'], category='company', title='t', summary='s')
+    with store._connect() as db:
+        listed = db.execute("SELECT event_id FROM studio_items WHERE key LIKE 'filing:%'").fetchone()[0]
+        assert agent_results._matching_event(db, pid, 'Codex', news, {'S1': {'url': url}}, []) == listed
+
+
+def test_a_saved_round_marks_the_scope_items_as_run(tmp_path):
+    app, web, connection, pid, runner = setup(tmp_path)
+    assert enable(web, pid, connection).status_code == 200
+    plan = app.state.studio_pipeline.monitoring_plan
+    watch = plan.add(pid, {'text': 'Partner supply relationship', 'queries': ['Synthetic Cells supply']},
+                     actor='agent', origin='draft', visibility='public', reason='synthetic')
+    run_id = runner.enqueue(pid, 'manual')
+    assert runner._claim()['id'] == run_id
+    hidden = plan.add(pid, {'text': 'Internal question', 'queries': ['Synthetic Cells board']},
+                      actor='agent', origin='draft', visibility='internal', reason='synthetic')
+    empty = plan.add(pid, {'text': 'No queries yet'}, actor='agent', origin='draft', visibility='public',
+                     reason='synthetic')
+    runner._finish(run_id, 'done', receipts=[{'saved': True, 'watch_id': 'scope-only'}])
+    assert not next(w for w in plan.monitor.watchpoints(pid) if w['id'] == watch['id'])['last_run_at']
+    run_id = runner.enqueue(pid, 'manual')
+    assert runner._claim()['id'] == run_id
+    runner._finish(run_id, 'done', receipts=[{'saved': True, 'batch_id': 'b1'}])
+    rows = {w['id']: w for w in plan.monitor.watchpoints(pid)}
+    assert rows[watch['id']]['last_run_at'] and rows[watch['id']]['last_attempt_at']
+    assert not rows[hidden['id']]['last_run_at'] and not rows[empty['id']]['last_run_at']
