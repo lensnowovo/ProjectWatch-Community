@@ -66,6 +66,13 @@ def _core_title(title):
     return re.sub(r'\s+', '', title.split('：', 1)[-1])
 
 
+def _around(text, names, before=80, after=160):
+    """The part of a passage around the first mention of the company, for a news card."""
+    at = min((i for i in (text.find(name) for name in names) if i >= 0), default=0)
+    start = max(0, at - before)
+    return ('…' if start else '') + text[start:at + after].strip() + ('…' if at + after < len(text) else '')
+
+
 def file_news(store, pid, item, evidence_id, names):
     """Show a saved announcement in the company news list, linked to its located passage.
 
@@ -98,7 +105,7 @@ def file_news(store, pid, item, evidence_id, names):
                 return None
         _, record = _head(store, pid, 'agent-filing:' + digest([item['extra']['source_identity']]))
         passage = ((record or {}).get('parts') or [{}])[0].get('text', '')
-        summary = re.sub(r'\[第\d+页\]\s*…?', '', passage).strip(' …\n')[:600]
+        summary = _around(re.sub(r'\[第\d+页\]\s*…?', '', passage).strip(' …\n'), names)
         # The issuer prefix is not the subject: a listed company's own routine notice names itself.
         importance = 'notable' if any(re.sub(r'\s+', '', name) in core for name in names) else 'routine'
         ts, event_id, item_id = now(), uuid.uuid4().hex, uuid.uuid4().hex

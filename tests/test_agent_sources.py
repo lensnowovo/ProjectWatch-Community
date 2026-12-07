@@ -256,7 +256,10 @@ def test_saved_announcements_appear_once_in_the_news_list_with_their_passage(tmp
     with store._connect() as db:
         summary = db.execute("SELECT e.summary FROM studio_events e JOIN studio_items i ON i.event_id=e.id "
                              "WHERE i.source='巨潮资讯' LIMIT 1").fetchone()[0]
-    assert summary.startswith(NAME)  # the page marker is not part of the summary
+    assert summary.startswith(NAME) and '[第' not in summary  # around the mention, without the page marker
+    long = 'x' * 500 + NAME + 'y' * 500
+    card = agent_sources._around(long, [NAME])
+    assert NAME in card and len(card) < 260 and card.startswith('…') and card.endswith('…')
 
 
 def test_a_later_codex_report_of_a_listed_announcement_joins_its_event(tmp_path, monkeypatch):
