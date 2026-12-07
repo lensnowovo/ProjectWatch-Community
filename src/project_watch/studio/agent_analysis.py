@@ -1,6 +1,7 @@
 """Owner-approved model analysis of a completed Codex collection, with no collection lane."""
 
 import json
+import re
 from collections import Counter
 from contextlib import closing
 from urllib.parse import urlsplit
@@ -297,6 +298,33 @@ def assess_questions(pipeline, execution, advisor, llm):
         return {'skipped': str(exc)[:200]}
 
 
+_REGION = re.compile(r'^(?:北京|上海|天津|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|'
+                     r'海南|四川|贵州|云南|陕西|甘肃|青海|台湾|内蒙古|广西|西藏|宁夏|新疆|香港|澳门|杭州|深圳|广州|苏州|'
+                     r'南京|武汉|成都|西安|合肥|宁波|无锡|厦门|青岛|长沙|郑州|济南|珠海|东莞|佛山|常州|嘉兴|绍兴|衢州|'
+                     r'温州|湖州|金华|台州|大连|沈阳|长春|哈尔滨|福州|南昌|昆明|贵阳|南宁|太原|石家庄|呼和浩特|兰州|'
+                     r'烟台|徐州|南通|扬州|泰州|镇江|中山|惠州|江门)(?:省|市)?')
+_SUFFIX = re.compile(r'(?:股份)?有限(?:责任)?公司$|集团$')
+_TRADE = re.compile(r'(?:科技|生物|医药|技术|信息|智能|网络|电子|集成电路|设计|健康|制药|新材料|软件|数据|半导体|'
+                    r'实业|控股|研发|工程|材料|能源|装备|系统|通信|光电|微电子|医疗|器械|发展)$')
+
+
+def trade_name(legal_name):
+    """'杭州德睿智药科技有限公司' -> '德睿智药'; '奇异摩尔（衢州）集成电路股份有限公司' -> '奇异摩尔'.
+
+    Hybrid background excerpts usually name the company this way; a full-name filter
+    dropped eleven of sixteen of them from a live profile.
+    """
+    name = re.sub(r'[（(][^）)]*[）)]', '', (legal_name or '').strip())
+    name = _SUFFIX.sub('', name)
+    name = _REGION.sub('', name)
+    while True:
+        shorter = _TRADE.sub('', name)
+        if shorter == name or len(shorter) < 2:
+            break
+        name = shorter
+    return name if len(name) >= 2 and not _TRADE.fullmatch(name) else ''
+
+
 def profile_hits(store, pid, materials):
     """Company background first, then company news newest first; each cites its admitted version."""
     background, news = [], []
@@ -336,6 +364,9 @@ def build_profile(pipeline, execution, llm, context):
     pid = execution.job['project_id']
     project = execution.store.get_project(pid)
     hits = profile_hits(execution.store, pid, context['materials'])
+    if project:
+        short = {trade_name(project.get(key)) for key in ('legal_name', 'name')} - {''}
+        project = {**project, 'aliases': [*(project.get('aliases') or ()), *sorted(short)]}
     if not project or not hits:
         return {'status': 'no_sources', 'facts': 0, 'published': False}
     result = build_public_profile(project, SimpleNamespace(has_search=False), llm, hits, evidence=pipeline.evidence,

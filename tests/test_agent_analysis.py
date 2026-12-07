@@ -649,3 +649,10 @@ def test_gaps_are_retried_a_bounded_number_of_times_and_never_borrow_peer_pages(
     assert agent_analysis.with_gaps(['brief'], [], tried, set()) == (['brief'], [])
     # An unknown or removed page name is never targeted.
     assert agent_analysis.with_gaps(['brief'], [], [{'pages': ['retired-page'], 'sections': []}], set())[0] == ['brief']
+
+
+@pytest.mark.parametrize('legal, short', [
+    ('杭州德睿智药科技有限公司', '德睿智药'), ('奇异摩尔（衢州）集成电路股份有限公司', '奇异摩尔'),
+    ('北京无界进化科技有限公司', '无界进化'), ('无界进化', '无界进化'), ('科技有限公司', ''), ('', '')])
+def test_profile_sources_match_the_trade_name_the_excerpts_use(legal, short):
+    assert agent_analysis.trade_name(legal) == short
