@@ -210,3 +210,18 @@ def test_an_excerpt_titled_as_the_brands_official_site_proposes_its_homepage(tmp
                    "VALUES ('i2',?,'k2','company','官网 coverage','https://news.qq.com/a/1','媒体','x','2026-12-01')",
                    (pid,))
     assert agent_sources.candidates(store, pid, [NAME]) == ['https://syncel.example/']
+
+
+def test_a_homepage_saved_as_company_background_proposes_itself(tmp_path):
+    from project_watch.studio import agent_analysis
+
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store = app.state.studio_store
+    with store._connect() as db, db:
+        agent_analysis.register_background(store, db, pid, 'company', {
+            'url': 'https://syncel.example/', 'title': 'SynCel | Cell analysis', 'published_at': None,
+            'text': 'SynCel builds instruments.'}, '')
+        agent_analysis.register_background(store, db, pid, 'company', {
+            'url': 'https://press.example/story', 'title': 'SynCel raises funds', 'published_at': None,
+            'text': 'SynCel raised a round.'}, '')
+    assert agent_sources.candidates(store, pid, [NAME]) == ['https://syncel.example/']

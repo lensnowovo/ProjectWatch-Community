@@ -130,7 +130,10 @@ def candidates(store, pid, names):
                                     "'agent-background:%'", (pid,)):
             evidence = json.loads(record)
             meta = evidence.get('source_metadata') or {}
-            hits.append({'url': meta.get('url') or '', 'title': meta.get('title') or '',
+            url = meta.get('url') or ''
+            # A homepage Codex saved as company background is itself an official-site signal.
+            root = urlsplit(url).path in ('', '/') and not urlsplit(url).query
+            hits.append({'url': url, 'title': ('官网 ' if root else '') + (meta.get('title') or ''),
                          'snippet': (evidence.get('parts') or [{}])[0].get('text', '')[:300]})
     # A partner's or a newspaper's page names the company too; only a page calling itself the
     # official site may propose its homepage. The homepage must still carry the company name.
