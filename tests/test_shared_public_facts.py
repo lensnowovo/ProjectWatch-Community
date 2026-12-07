@@ -104,3 +104,18 @@ def test_sparse_page_scope_never_expands_a_judgment_batch_past_its_context_bound
                for originals, _, _ in planned)
     assert [ref for _, _, groups in planned for group in groups for ref in group] == eligible
     assert [ref for _, judgments, _ in planned for ref in judgments] == list(sources)
+
+
+def test_a_company_fact_filed_under_an_unrequested_company_page_reaches_the_requested_one():
+    filed = [point('external', 'facts', {'S2': '第二段原文'}), point('competition', 'facts', {'S2': '第二段原文'})]
+    result = _clean({'judgments': [], 'pages': filed}, ('position',), ('brief', 'chain'), MATERIALS,
+                    judgment_refs={'S1'}, page_groups=[{'S1'}, {'S2'}], schema=REPLY_SCHEMA)
+    assert [(p['section'], p['refs']) for p in result['pages']] == [('brief', ['S2'])]
+    assert not result['pages_complete']  # a peer fact is not moved to a company page
+
+
+def test_an_unquoted_misfiled_fact_is_still_dropped():
+    result = _clean({'judgments': [], 'pages': [point('overview', 'facts', {'S2': '原文里没有的话'})]},
+                    ('position',), ('brief',), MATERIALS, judgment_refs={'S1'}, page_groups=[{'S1'}, {'S2'}],
+                    schema=REPLY_SCHEMA)
+    assert result['pages'] == []
