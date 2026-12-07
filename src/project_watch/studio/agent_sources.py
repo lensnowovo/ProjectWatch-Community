@@ -62,6 +62,51 @@ def _passes(exc):
         isinstance(exc, RuntimeError) and not isinstance(exc, HttpError))
 
 
+def _core_title(title):
+    return re.sub(r'\s+', '', title.split('：', 1)[-1])
+
+
+def file_news(store, pid, item, evidence_id, names):
+    """Show a saved announcement in the company news list, linked to its located passage.
+
+    Importance is a rule, not a model judgment: notable when the title names the company,
+    routine when only the text does. An announcement Codex already reported is not repeated.
+    """
+    import uuid
+
+    from project_watch.studio.event_revisions import record as record_event
+
+    key = 'filing:' + digest([item['extra']['source_identity']])
+    title, url = item['title'][:300], item['url']
+    core = _core_title(title)
+    with closing(store._connect()) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute('SELECT 1 FROM studio_items WHERE project_id=? AND key=?', (pid, key)).fetchone():
+            return None
+        for other_title, other_url in db.execute('SELECT title,url FROM studio_items WHERE project_id=?', (pid,)):
+            if other_url == url or (len(core) >= 8 and core in re.sub(r'\s+', '', other_title or '')):
+                return None
+        _, record = _head(store, pid, 'agent-filing:' + digest([item['extra']['source_identity']]))
+        passage = ((record or {}).get('parts') or [{}])[0].get('text', '')
+        importance = 'notable' if any(name in title for name in names) else 'routine'
+        day = str(item.get('published_at') or '')[:10] or None
+        ts, event_id, item_id = now(), uuid.uuid4().hex, uuid.uuid4().hex
+        db.execute('INSERT INTO studio_events (id,project_id,title,summary,impact,category,importance,event_at,'
+                   'created_at,updated_at,notified_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                   (event_id, pid, title, passage[:600], '', 'company', importance, day, ts, ts, ts))
+        db.execute('INSERT INTO studio_items (id,project_id,key,category,title,url,source,snippet,published_at,'
+                   'collected_at,triaged,relevant,importance,summary,impact,extra,body,body_status,event_id) '
+                   'VALUES (?,?,?,?,?,?,?,?,?,?,1,1,?,?,?,?,?,?,?)',
+                   (item_id, pid, key, 'company', title, url, '巨潮资讯', passage[:600], day, ts, importance,
+                    passage[:600], '', json.dumps({'stable_source': 'cninfo',
+                                                   'assertion': 'Located passage of the announcement PDF'},
+                                                  ensure_ascii=False), passage, 'filing_text', event_id))
+        db.execute('INSERT INTO studio_item_evidence VALUES (?,?,?,?,?,?) ON CONFLICT(item_id) DO NOTHING',
+                   (item_id, pid, evidence_id, 'own_text', 'agent_excerpt', ts))
+        record_event(db, pid, event_id)
+    return item_id
+
+
 def filings(pipeline, execution, http, project, names):
     """Announcements whose PDF text names the company; each saved once and reused afterwards."""
     from project_watch.studio.collection_pages import cninfo_page
@@ -89,6 +134,7 @@ def filings(pipeline, execution, http, project, names):
         known, _ = _head(execution.store, pid, key)
         if known:
             saved.append(known)
+            file_news(execution.store, pid, item, known, names)
             continue
         if identity in missed or read >= FILING_READS or not item['url'].startswith('https://' + FILING_HOST + '/'):
             continue
@@ -110,6 +156,7 @@ def filings(pipeline, execution, http, project, names):
             saved.append(_save(execution.store, pid, key, 'agent-stable-filing-v1', title=item['title'],
                                url=item['url'], published_at=str(item.get('published_at') or '')[:10],
                                text=passages, website=project.get('website')))
+            file_news(execution.store, pid, item, saved[-1], names)
         elif response.status == 200:
             missed.add(identity)  # read once; it does not name the company in extractable text
     execution.store.set_state(NO_MENTION + pid, json.dumps(sorted(missed)[-500:]))
