@@ -53,7 +53,8 @@ export function NewsView({ detail, financing }: { detail: ProjectDetail; financi
   const outlook = detail.brief?.outlook;
   const stale = detail.brief?.dependency?.status === "stale";
   // Hybrid rounds publish a reviewed company summary page rather than a brief record.
-  const reading = detail.brief?.summary || detail.page_summaries?.brief?.text || "";
+  const page = detail.page_summaries?.brief;
+  const reading = detail.brief?.summary || (page && !page.historical ? page.text : "");
   const hasOutlook = !stale && !!outlook && ["opportunities", "threats", "verify"].some((k) => (outlook as Record<string, BriefEntry[] | undefined>)[k]?.length);
   const update = (changed: Item) => {
     const revise = (items: Item[]) => items.map(i => i.id === changed.id ? changed : i).filter(i => i.status !== "dismissed");

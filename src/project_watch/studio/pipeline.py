@@ -2725,7 +2725,8 @@ class StudioWorker:
                         continue
                     # Insight and question artifacts are rebuilt by the next round's analysis.
                     kind = {"profile": "internal", "public_profile": "public_profile", "brief": "brief"}.get(dependency["kind"] if dependency else "")
-                    if not kind:
+                    if not kind or project.get("execution_mode") == "agent":
+                        # Agent projects have no classic jobs: their next round's analysis rebuilds these.
                         new_status = "awaiting_source_update"
                     else:
                         if not model_ready or project["status"] != "active" or not project["activated"]:

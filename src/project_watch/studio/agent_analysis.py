@@ -1,6 +1,7 @@
 """Owner-approved model analysis of a completed Codex collection, with no collection lane."""
 
 import json
+from collections import Counter
 from contextlib import closing
 from urllib.parse import urlsplit
 
@@ -15,7 +16,7 @@ INPUT = 'agent-analysis-input-v1'
 PEER_PROTOCOL = 5
 EARLIER_LIMIT = 60  # most recent earlier excerpts carried into a later round's analysis
 PROFILE = 'agent-profile-v1'  # outcome of the company profile built from this job's excerpts
-PROFILE_SOURCES = 24
+GAP_ATTEMPTS = 3  # rounds that may retry a never-published page or judgment
 PEER_PROTOCOLS = (1, 2, 3, 4, PEER_PROTOCOL)
 PAGES = {
     'company': ('brief', 'overview', 'external'),
@@ -135,6 +136,25 @@ def targets(categories):
     return pages, sections
 
 
+def with_gaps(pages, sections, plans, published):
+    """Add pages and judgments earlier rounds planned but never published.
+
+    Live rounds only re-read what new news touched, so a section rejected once (a chain or
+    technology judgment) stayed empty for good. Peer-round pages keep their own editorial
+    protocol and are not borrowed; a gap is retried for a bounded number of rounds.
+    """
+    planned = Counter()
+    for plan in plans:
+        if 'peer_editorial' not in plan:
+            planned.update(['page-summary:' + p for p in plan.get('pages', ())]
+                           + ['snapshot-section:' + s for s in plan.get('sections', ())])
+    missing = {key for key, count in planned.items() if key not in published and count < GAP_ATTEMPTS}
+    known = {page for group in PAGES.values() for page in group}
+    retried = {key.split(':', 1)[1] for key in missing if key.startswith('page-summary:')} & known
+    return (sorted(set(pages) | retried),
+            [s for s in section_order() if s in set(sections) or 'snapshot-section:' + s in missing])
+
+
 def section_order():
     from project_watch.studio.section_analysis import SECTIONS
 
@@ -168,26 +188,19 @@ def schedule(store, db, run_id, receipts, binding):
     scoped_peer = pages == ['competition'] and sections == ['position']
     # A rewritten page covers the company so far, not only this round: earlier rounds'
     # admitted excerpts stay in scope while they are current and permitted.
-    earlier, planned_pages, planned_sections = set(), set(), set()
+    earlier, plans = set(), []
     for (data,) in db.execute('SELECT c.data FROM studio_job_checkpoints c JOIN studio_jobs j ON j.id=c.job_id '
                               'WHERE j.project_id=? AND c.stage=?', (pid, INPUT)):
-        earlier_plan = json.loads(data)
-        earlier.update(earlier_plan.get('evidence', ()))
-        planned_pages.update(earlier_plan.get('pages', ()))
-        planned_sections.update(earlier_plan.get('sections', ()))
+        plans.append(json.loads(data))
+        earlier.update(plans[-1].get('evidence', ()))
     if not scoped_peer:
-        # A page or judgment an earlier round planned but never published is retried with the
-        # carried excerpts: live rounds only re-read what new news touched, so a section rejected
-        # once (a chain or technology judgment) stayed empty for good.
         published = {row[0] for row in db.execute(
             "SELECT artifact_key FROM studio_insight_heads WHERE project_id=? AND "
             "(artifact_key LIKE 'page-summary:%' OR artifact_key LIKE 'snapshot-section:%')", (pid,))}
-        pages = sorted(set(pages) | {p for p in planned_pages if 'page-summary:' + p not in published})
-        missing = {s for s in planned_sections if 'snapshot-section:' + s not in published}
-        sections = [s for s in section_order() if s in set(sections) | missing]
+        pages, sections = with_gaps(pages, sections, plans, published)
     if scoped_peer:
         earlier &= material_snapshot.peer_versions(store, pid)
-    carried = []
+    carried, background = [], set()
     for eid in sorted(earlier - evidence):
         row = db.execute('SELECT v.seq FROM studio_evidence_heads h JOIN studio_evidence_versions v '
                          'ON v.id=h.evidence_version_id WHERE h.project_id=? AND h.evidence_version_id=?',
@@ -197,9 +210,14 @@ def schedule(store, db, run_id, receipts, binding):
                 material_snapshot._permitted(db, pid, eid)
             except material_snapshot.NotPermitted:
                 continue
-            carried.append((row[0], eid))
+            key = db.execute('SELECT source_key FROM studio_evidence_versions WHERE id=?', (eid,)).fetchone()[0]
+            if key.startswith('agent-background:'):
+                background.add(eid)  # company basics (profile material) do not age out
+            else:
+                carried.append((row[0], eid))
     # Bounded so a weekly round's analysis cost stays flat as history grows.
     evidence.update(eid for _, eid in sorted(carried, reverse=True)[:EARLIER_LIMIT])
+    evidence.update(background)
     job = store.enqueue(pid, 'analyze', input_version=PREFIX + run_id, db=db, once_per_input=True)
     if job.get('input_version') != PREFIX + run_id:
         return None
@@ -259,8 +277,7 @@ def run(pipeline, execution):
         advisor = getattr(pipeline, 'question_advisor', None)
         if plan.get('questions') and advisor is not None:
             # Research questions were only assessed by the classic analysis; hybrid rounds left them all open.
-            attempt(execution, 'agent_questions', lambda: pipeline.questions.assess(
-                advisor, llm, pid, execution.store.get_project(pid) or {}))
+            attempt(execution, 'agent_questions', lambda: assess_questions(pipeline, execution, advisor, llm))
     pages, sections = pages or {}, sections or {}
     published_pages, published_sections = pages.get('published', []), sections.get('published', [])
     return {'status': 'complete' if set(published_pages) == set(plan['pages'])
@@ -268,6 +285,16 @@ def run(pipeline, execution):
             'finished_at': now(), 'snapshot_id': snapshot['id'], 'pages': published_pages,
             'published': published_sections, 'fingerprint': digest([published_pages, published_sections]),
             **({'profile': profile} if profile is not None else {})}
+
+
+def assess_questions(pipeline, execution, advisor, llm):
+    """Optional: a question whose inputs changed meanwhile waits for the next round, not the job."""
+    pid = execution.job['project_id']
+    try:
+        pipeline.monitoring_plan.explorations.refresh(pid, pipeline.questions)
+        return {'written': pipeline.questions.assess(advisor, llm, pid, execution.store.get_project(pid) or {})}
+    except ValueError as exc:
+        return {'skipped': str(exc)[:200]}
 
 
 def profile_hits(store, pid, materials):
@@ -290,7 +317,7 @@ def profile_hits(store, pid, materials):
                 if row and row[0] == 'company':
                     news.append(hit)
     news.sort(key=lambda hit: str(hit['published_at'] or ''), reverse=True)
-    return (background + news)[:PROFILE_SOURCES]
+    return background + news  # the builder keeps this order and its own 24-source cap
 
 
 def build_profile(pipeline, execution, llm, context):
@@ -311,8 +338,14 @@ def build_profile(pipeline, execution, llm, context):
     hits = profile_hits(execution.store, pid, context['materials'])
     if not project or not hits:
         return {'status': 'no_sources', 'facts': 0, 'published': False}
-    result = build_public_profile(project, SimpleNamespace(has_search=False), llm, hits, evidence=pipeline.evidence)
-    published = bool(result['facts']) and pipeline.publish_public_profile(pid, result, enqueue_brief=False)
-    outcome = {'status': result['outcome']['status'], 'facts': len(result['facts']), 'published': bool(published)}
+    result = build_public_profile(project, SimpleNamespace(has_search=False), llm, hits, evidence=pipeline.evidence,
+                                  keep_order=True)
+    current = execution.store.get_public_profile(pid) or {}
+    smaller = (len(result['facts']) < len(current.get('facts') or ())
+               and (current.get('dependency') or {}).get('status') == 'current')
+    # A thinner rebuild never replaces a current, richer profile (it is kept until its sources change).
+    published = bool(result['facts']) and not smaller and pipeline.publish_public_profile(pid, result, enqueue_brief=False)
+    outcome = {'status': result['outcome']['status'], 'facts': len(result['facts']), 'published': bool(published),
+               **({'kept_current': len(current['facts'])} if smaller else {})}
     execution.checkpoint(PROFILE, outcome)
     return outcome

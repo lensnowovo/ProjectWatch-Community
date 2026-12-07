@@ -509,7 +509,7 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
     assert enable(web, pid, connection, analyze_with_model=True,
                   expected_analysis_binding=target['binding']).status_code == 200
 
-    def round_(n, category):
+    def round_(n, category, background=False):
         run_id = runner.enqueue(pid, 'manual')
         assert runner._claim()['id'] == run_id
         body = payload(version)
@@ -519,6 +519,11 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
         for field in ('company', 'brief', 'deep'):
             body.pop(field)
         body.update(idempotency_key=f'round-{n}')
+        if background:
+            body['sources'].append({'id': 'BG', 'kind': 'public', 'title': 'Company profile',
+                                    'url': 'https://company.example/about', 'published_at': '2024-01-01',
+                                    'text': 'Synthetic Cells was founded in 2020.', 'read_scope': 'partial'})
+            body['background'] = [{'direction': 'company', 'refs': ['BG']}]
         receipt = _write(web, pid, grant, body)
         runner._finish(run_id, 'done', receipts=[receipt], review_binding=binding)
         claim = store.claim('round')
@@ -559,6 +564,17 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
                                                                       - set(second['evidence']))
     assert len(bounded['evidence']) == 3 and newest < set(bounded['evidence'])
     assert not set(second['evidence']) & set(bounded['evidence'])
+    # Company background (profile material) is carried beyond the bound.
+    version, _ = round_(7, 'company', background=True)
+    with closing(store._connect()) as db:
+        [kept] = [r[0] for r in db.execute("SELECT id FROM studio_evidence_versions WHERE project_id=? "
+                                             "AND source_key LIKE 'agent-background:%'", (pid,))]
+    agent_analysis.EARLIER_LIMIT = 0
+    try:
+        version, eighth = round_(8, 'company')
+    finally:
+        agent_analysis.EARLIER_LIMIT = 60
+    assert kept in eighth['evidence'] and len(eighth['evidence']) == 2
 
 
 def test_the_company_profile_is_built_from_the_jobs_admitted_excerpts(tmp_path):
@@ -599,4 +615,37 @@ def test_the_company_profile_is_built_from_the_jobs_admitted_excerpts(tmp_path):
     # A resumed job reuses its saved outcome and sends nothing.
     assert agent_analysis.build_profile(pipeline, execution, llm, {'materials': materials}) == outcome
     assert len(sent) == 1
+    # A later, thinner rebuild does not replace the current profile.
+    later = SimpleNamespace(job={'project_id': pid}, store=store, read_checkpoint={}.get, checkpoint=lambda *_: None)
+    thin = SimpleNamespace(ready=True, json=lambda *_a, **_k: {'facts': [answer('', '')['facts'][0]]})
+    kept = agent_analysis.build_profile(pipeline, later, thin, {'materials': materials})
+    assert kept['published'] is False and kept['kept_current'] == 2
+    assert len(store.get_public_profile(pid)['facts']) == 2
 
+
+def test_a_question_whose_inputs_changed_does_not_fail_the_analysis():
+    from types import SimpleNamespace
+
+    def changed(*_args):
+        raise ValueError('question input changed before commit')
+    pipeline = SimpleNamespace(questions=SimpleNamespace(assess=changed),
+                               monitoring_plan=SimpleNamespace(explorations=SimpleNamespace(refresh=lambda *_: None)))
+    execution = SimpleNamespace(job={'project_id': 'p'}, store=SimpleNamespace(get_project=lambda _pid: {}))
+    assert agent_analysis.assess_questions(pipeline, execution, object(), object()) == {
+        'skipped': 'question input changed before commit'}
+
+
+
+def test_gaps_are_retried_a_bounded_number_of_times_and_never_borrow_peer_pages():
+    company = {'pages': ['brief', 'external', 'overview'], 'sections': ['position', 'chain']}
+    peer = {'pages': ['competition'], 'sections': ['position'], 'peer_editorial': 5}
+    pages, sections = agent_analysis.with_gaps(['brief', 'chain'], ['chain'], [company, peer],
+                                               {'page-summary:brief', 'snapshot-section:position'})
+    assert pages == ['brief', 'chain', 'external', 'overview'] and sections == ['chain']
+    # A peer round's unpublished competition page is left to the peer protocol.
+    assert 'competition' not in agent_analysis.with_gaps(['brief'], [], [peer], set())[0]
+    # After GAP_ATTEMPTS planned rounds without a publication, the gap is no longer added.
+    tried = [{'pages': ['technology'], 'sections': ['technology']}] * agent_analysis.GAP_ATTEMPTS
+    assert agent_analysis.with_gaps(['brief'], [], tried, set()) == (['brief'], [])
+    # An unknown or removed page name is never targeted.
+    assert agent_analysis.with_gaps(['brief'], [], [{'pages': ['retired-page'], 'sections': []}], set())[0] == ['brief']
