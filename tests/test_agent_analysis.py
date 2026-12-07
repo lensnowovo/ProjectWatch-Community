@@ -531,10 +531,10 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
     assert len(first['evidence']) == 1
     # Round 1's excerpt stays in scope; the one written before analysis was switched on was never admitted.
     assert set(first['evidence']) < set(second['evidence']) and len(second['evidence']) == 2
-    assert 'brief' in second['pages']
+    assert 'brief' in second['pages'] and second['profile'] == 1
     # A competitor-only round keeps the narrow peer scope instead of reading every company excerpt.
     version, peer = round_(3, 'competitor')
-    assert peer['pages'] == ['competition'] and len(peer['evidence']) == 1
+    assert peer['pages'] == ['competition'] and len(peer['evidence']) == 1 and 'profile' not in peer
     version, peer_again = round_(4, 'competitor')
     assert set(peer['evidence']) < set(peer_again['evidence']) and len(peer_again['evidence']) == 2
     # An excerpt withdrawn since its round is no longer carried forward.
@@ -552,3 +552,44 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
                                                                       - set(second['evidence']))
     assert len(bounded['evidence']) == 3 and newest < set(bounded['evidence'])
     assert not set(second['evidence']) & set(bounded['evidence'])
+
+
+def test_the_company_profile_is_built_from_the_jobs_admitted_excerpts(tmp_path):
+    from types import SimpleNamespace
+
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store, pipeline = app.state.studio_store, app.state.studio_pipeline
+    name = store.get_project(pid)['name']
+    text = f'{name}成立于2020年，总部位于杭州，主营合成细胞检测产品。'
+    with closing(store._connect()) as db, db:
+        eid = agent_analysis.register_background(store, db, pid, 'company', {
+            'url': 'https://company.example/about', 'title': '公司介绍', 'published_at': '2025-01-01', 'text': text}, '')
+        materials = [{'evidence_version_id': eid, 'evidence': material_snapshot._permitted(db, pid, eid)}]
+        versions = db.execute('SELECT COUNT(*) FROM studio_evidence_versions').fetchone()[0]
+    sent = []
+
+    def answer(system, user, **kwargs):
+        sent.append(user)
+        return {'facts': [
+            {'kind': 'founded', 'label': '成立时间', 'text': '成立于2020年', 'date': '2020',
+             'refs': [{'ref': 'P1', 'quote': '成立于2020年'}]},
+            {'kind': 'business', 'label': '主营业务', 'text': '主营合成细胞检测产品',
+             'refs': [{'ref': 'P1', 'quote': '主营合成细胞检测产品'}]},
+            {'kind': 'person', 'label': '某人', 'text': '创始人为某人', 'refs': [{'ref': 'P1', 'quote': '创始人为某人'}]}]}
+
+    checkpoints = {}
+    execution = SimpleNamespace(job={'project_id': pid}, store=store, read_checkpoint=checkpoints.get,
+                                checkpoint=checkpoints.__setitem__)
+    llm = SimpleNamespace(ready=True, json=answer)
+    outcome = agent_analysis.build_profile(pipeline, execution, llm, {'materials': materials})
+    assert outcome == {'status': 'partial', 'facts': 2, 'published': True}  # the unquoted founder is dropped
+    profile = store.get_public_profile(pid)
+    assert {f['kind'] for f in profile['facts']} == {'founded', 'business'}
+    assert all(r['evidence_version_id'] == eid for f in profile['facts'] for r in f['refs'])
+    with closing(store._connect()) as db:
+        assert db.execute('SELECT COUNT(*) FROM studio_evidence_versions').fetchone()[0] == versions  # no copies
+        assert not db.execute("SELECT 1 FROM studio_jobs WHERE project_id=? AND kind='brief'", (pid,)).fetchone()
+    # A resumed job reuses its saved outcome and sends nothing.
+    assert agent_analysis.build_profile(pipeline, execution, llm, {'materials': materials}) == outcome
+    assert len(sent) == 1
+

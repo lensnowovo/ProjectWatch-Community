@@ -247,7 +247,10 @@ def build_public_profile(project: dict, collectors, llm, existing: list[dict], *
         marker = f"P{len(sources) + 1}"
         sources[marker] = {"title": title, "url": url, "source": str(hit.get("source") or ""),
                            "published_at": hit.get("published_at"), "excerpt": excerpt}
-        if evidence is not None:
+        if hit.get("evidence_version_id"):
+            # Already admitted excerpt (part 0 is the excerpt text): cite it, do not save a copy.
+            sources[marker]["evidence_version_id"] = hit["evidence_version_id"]
+        elif evidence is not None:
             from project_watch.studio.monitoring_contracts import EvidenceInput, EvidencePart
             from project_watch.studio.provenance import provenance
 

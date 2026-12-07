@@ -2015,6 +2015,10 @@ class Pipeline:
                 'rejected': '本轮整理的条目缺少有效依据，已有档案保留。',
             }.get(status, '本轮未整理出可引用的公司信息，已有档案保留。')
             raise ModelError(message, code='public_profile_no_output')
+        self.publish_public_profile(project_id, result)
+
+    def publish_public_profile(self, project_id, result, *, enqueue_brief=True):
+        """Store a built profile and its located facts; returns whether it became current."""
         def publish_facts(db):
             if not result['facts']:
                 return
@@ -2040,8 +2044,9 @@ class Pipeline:
             dependency = self.store.put_compiled_profile(project_id, result, result.get("evidence_ids", []),
                 expected_generation=generation, public=True, on_current=publish_facts)
             published = dependency['status'] == 'current'
-        if published and result["facts"]:
+        if published and result["facts"] and enqueue_brief:
             self.store.enqueue(project_id, "brief")
+        return published
 
     # ------------------------------------------------------------------ brief
     def run_brief(self, job: dict) -> None:

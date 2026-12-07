@@ -14,6 +14,8 @@ PREFIX = 'agent-analysis:'
 INPUT = 'agent-analysis-input-v1'
 PEER_PROTOCOL = 5
 EARLIER_LIMIT = 60  # most recent earlier excerpts carried into a later round's analysis
+PROFILE = 'agent-profile-v1'  # outcome of the company profile built from this job's excerpts
+PROFILE_SOURCES = 24
 PEER_PROTOCOLS = (1, 2, 3, 4, PEER_PROTOCOL)
 PAGES = {
     'company': ('brief', 'overview', 'external'),
@@ -185,6 +187,8 @@ def schedule(store, db, run_id, receipts, binding):
     db.execute('INSERT OR IGNORE INTO studio_job_checkpoints VALUES (?,?,?)',
                (job['id'], INPUT, json.dumps({'binding': binding, 'evidence': sorted(evidence),
                                              'pages': pages, 'sections': sections,
+                                             # From 2026-12-07: the company profile is built from the same excerpts.
+                                             **({'profile': 1} if 'overview' in pages else {}),
                                              **({'peer_editorial': PEER_PROTOCOL} if scoped_peer else {})})))
     return job['id']
 
@@ -229,9 +233,61 @@ def run(pipeline, execution):
             pipeline, execution, targets=plan['pages'], shared_context=context, shared_llm=llm))
         _, sections = attempt(execution, 'agent_sections', lambda: analyze_job.sections(
             pipeline, execution, llm, context, affected=set(plan['sections']), strict_targets=True))
+        profile = None
+        if plan.get('profile'):
+            _, profile = attempt(execution, 'agent_profile', lambda: build_profile(pipeline, execution, llm, context))
     pages, sections = pages or {}, sections or {}
     published_pages, published_sections = pages.get('published', []), sections.get('published', [])
     return {'status': 'complete' if set(published_pages) == set(plan['pages'])
             and set(published_sections) == set(plan['sections']) else 'partial',
             'finished_at': now(), 'snapshot_id': snapshot['id'], 'pages': published_pages,
-            'published': published_sections, 'fingerprint': digest([published_pages, published_sections])}
+            'published': published_sections, 'fingerprint': digest([published_pages, published_sections]),
+            **({'profile': profile} if profile is not None else {})}
+
+
+def profile_hits(store, pid, materials):
+    """Company background first, then company news newest first; each cites its admitted version."""
+    background, news = [], []
+    with closing(store._connect()) as db:
+        for material in materials:
+            evidence = material['evidence']
+            parts = evidence.get('parts') or []
+            meta = evidence.get('source_metadata') or {}
+            if not parts or not str(parts[0].get('text') or '').strip():
+                continue
+            hit = {'url': meta.get('url') or '', 'title': meta.get('title') or '', 'body': parts[0]['text'],
+                   'published_at': meta.get('published_at'), 'evidence_version_id': material['evidence_version_id']}
+            key = evidence['source_key']
+            if key.startswith('agent-background:'):
+                background.append(hit)
+            elif key.startswith('item:'):
+                row = db.execute('SELECT category FROM studio_items WHERE project_id=? AND id=?', (pid, key[5:])).fetchone()
+                if row and row[0] == 'company':
+                    news.append(hit)
+    news.sort(key=lambda hit: str(hit['published_at'] or ''), reverse=True)
+    return (background + news)[:PROFILE_SOURCES]
+
+
+def build_profile(pipeline, execution, llm, context):
+    """Company profile (introduction, products, team, financing, history) from this job's excerpts.
+
+    Live hybrid rounds left the whole profile empty: Codex only collects, and analysis wrote pages
+    and judgments but never the profile. Every fact keeps a verbatim quote of an admitted excerpt.
+    """
+    from types import SimpleNamespace
+
+    from project_watch.studio.public_profile import build_public_profile
+
+    saved = execution.read_checkpoint(PROFILE)
+    if saved is not None:
+        return saved
+    pid = execution.job['project_id']
+    project = execution.store.get_project(pid)
+    hits = profile_hits(execution.store, pid, context['materials'])
+    if not project or not hits:
+        return {'status': 'no_sources', 'facts': 0, 'published': False}
+    result = build_public_profile(project, SimpleNamespace(has_search=False), llm, hits, evidence=pipeline.evidence)
+    published = bool(result['facts']) and pipeline.publish_public_profile(pid, result, enqueue_brief=False)
+    outcome = {'status': result['outcome']['status'], 'facts': len(result['facts']), 'published': bool(published)}
+    execution.checkpoint(PROFILE, outcome)
+    return outcome
