@@ -97,3 +97,26 @@ def test_facts_dropped_only_for_missing_context_are_listed_for_a_rewrite():
 def test_an_approved_page_lists_no_context_facts():
     outcome = review(fact_fallback=True, context_repair=True)
     assert outcome['status'] == 'approved' and 'context_facts' not in outcome
+
+
+def dependent_answer():
+    answer = response()
+    for check in answer['checks'][2:]:
+        check['standalone'] = False
+    return answer
+
+
+def test_a_contradicted_fact_is_not_offered_to_a_rewrite():
+    contradiction = {'field': 'overview.details.0.text', 'code': 'contradicted', 'reason': 'counter source'}
+    outcome = page_summaries.reviewed_fields('overview', draft(), sources(), dependent_answer(),
+                                             {'issues': [contradiction]}, context_repair=True)
+    texts = [f['text'] for f in outcome['context_facts']]
+    assert DETAILS[0][0] not in texts and DETAILS[1][0] in texts
+
+
+def test_a_fact_whose_quote_is_from_another_source_is_not_offered_to_a_rewrite():
+    answer = dependent_answer()
+    answer['checks'][2]['evidence'] = [dict(ref='S3', quote=DETAILS[1][0])]  # cites S2, quotes S3
+    outcome = page_summaries.reviewed_fields('overview', draft(), sources(), answer, {'issues': []},
+                                             context_repair=True)
+    assert DETAILS[0][0] not in [f['text'] for f in outcome['context_facts']]

@@ -559,11 +559,12 @@ def test_a_job_started_before_context_repair_rewrites_from_verified_details_only
     project.add(2)
     plain, base = project.respond, project._reviewer
     repairs = []
-    real = pages.reviewed_fields
 
     def respond(system, user, **kwargs):
         if '为某一页重写开篇正文' in system:
-            repairs.append(json.loads(user))
+            payload = json.loads(user)
+            repairs.append((system, payload))
+            return {'sentences': [dict(text='重写：合成试验仍在招募。', refs=payload['facts'][0]['refs'])]}
         return plain(system, user, **kwargs)
 
     def reviewer(*args):
@@ -572,7 +573,10 @@ def test_a_job_started_before_context_repair_rewrites_from_verified_details_only
         def strict(system, payload):
             response = review(system, payload)
             for check in response.get('checks', []):
-                if check['field'].endswith('sentences.0.summary'):
+                text = payload['fields'].get(check['field'], '')
+                if text.startswith('重写') or '.details.' in check['field']:
+                    check['inference'] = 'direct'  # details stay standalone and verified
+                elif check['field'].endswith('sentences.0.summary'):
                     check.update(status='insufficient', evidence=[])
                 else:
                     check.update(inference='direct', standalone=False)
@@ -581,9 +585,16 @@ def test_a_job_started_before_context_repair_rewrites_from_verified_details_only
         return strict
     monkeypatch.setattr(project.pipeline, 'tools', lambda **kw: (None, None, SimpleNamespace(json=respond), None))
     monkeypatch.setattr(pages.analyze_job, '_reviewer', reviewer)
-    monkeypatch.setattr(pages, 'reviewed_fields', lambda *a, **kw: real(*a, **{**kw, 'context_repair': False}))
-    _, result, _ = project.summarize()
-    assert repairs == [] and result['pages']['trials'] == 'rejected'
+    job = legacy_job(project.store, project.pid, 'page_summary', status='running', input_version='analyze:x')
+    execution = JobExecution(project.store, job)
+    # The protocol an existing job froze before this change: no context_repair flag.
+    execution.checkpoint(pages.EXECUTION_PROTOCOL, {
+        'version': 1, 'binding': project.pipeline.model_binding(), 'peer_scope': False, 'dated_claims': True,
+        'competition_editorial': 3, 'company_reading': True, 'brief_progress': 2})
+    result = pages.run(project.pipeline, execution)
+    [(system, payload)] = repairs
+    assert pd.CONTEXT_REPAIR not in system and set(payload) == {'page_contract', 'facts'}
+    assert payload['facts'] and result['pages']['trials'] == 'repaired_approved'
 
 
 def test_a_newer_fact_state_that_does_not_match_is_not_skipped_for_an_older_one(project, monkeypatch):
