@@ -527,13 +527,19 @@ def test_a_later_round_rewrites_pages_from_earlier_admitted_excerpts_too(tmp_pat
         return receipt['version'], JobExecution(store, claim).read_checkpoint(agent_analysis.INPUT)
 
     version, first = round_(1, 'company')
-    version, second = round_(2, 'company')
+    with closing(store._connect()) as db, db:  # round 1 published its brief page and position judgment only
+        db.execute('PRAGMA foreign_keys=OFF')
+        db.executemany('INSERT INTO studio_insight_heads VALUES (?,?,?)',
+                       [(pid, 'page-summary:brief', 'synthetic'), (pid, 'snapshot-section:position', 'synthetic')])
+    version, second = round_(2, 'chain')
     assert len(first['evidence']) == 1
     # Round 1's excerpt stays in scope; the one written before analysis was switched on was never admitted.
     assert set(first['evidence']) < set(second['evidence']) and len(second['evidence']) == 2
     assert 'brief' in second['pages'] and second['profile'] == 1
     # A competitor-only round keeps the narrow peer scope instead of reading every company excerpt.
     version, peer = round_(3, 'competitor')
+    # A later round retries what an earlier one planned but never published.
+    assert second['pages'] == ['brief', 'chain', 'external', 'overview'] and second['sections'] == ['chain']
     assert peer['pages'] == ['competition'] and len(peer['evidence']) == 1 and 'profile' not in peer
     version, peer_again = round_(4, 'competitor')
     assert set(peer['evidence']) < set(peer_again['evidence']) and len(peer_again['evidence']) == 2

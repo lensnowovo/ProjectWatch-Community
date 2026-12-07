@@ -135,6 +135,12 @@ def targets(categories):
     return pages, sections
 
 
+def section_order():
+    from project_watch.studio.section_analysis import SECTIONS
+
+    return [s for s in SECTIONS if s != 'operations']
+
+
 def schedule(store, db, run_id, receipts, binding):
     """Admit only evidence from this successful run's persisted public write receipts."""
     run = db.execute('SELECT project_id,started_at,status FROM studio_agent_runs WHERE id=?', (run_id,)).fetchone()
@@ -162,10 +168,23 @@ def schedule(store, db, run_id, receipts, binding):
     scoped_peer = pages == ['competition'] and sections == ['position']
     # A rewritten page covers the company so far, not only this round: earlier rounds'
     # admitted excerpts stay in scope while they are current and permitted.
-    earlier = set()
+    earlier, planned_pages, planned_sections = set(), set(), set()
     for (data,) in db.execute('SELECT c.data FROM studio_job_checkpoints c JOIN studio_jobs j ON j.id=c.job_id '
                               'WHERE j.project_id=? AND c.stage=?', (pid, INPUT)):
-        earlier.update(json.loads(data).get('evidence', ()))
+        earlier_plan = json.loads(data)
+        earlier.update(earlier_plan.get('evidence', ()))
+        planned_pages.update(earlier_plan.get('pages', ()))
+        planned_sections.update(earlier_plan.get('sections', ()))
+    if not scoped_peer:
+        # A page or judgment an earlier round planned but never published is retried with the
+        # carried excerpts: live rounds only re-read what new news touched, so a section rejected
+        # once (a chain or technology judgment) stayed empty for good.
+        published = {row[0] for row in db.execute(
+            "SELECT artifact_key FROM studio_insight_heads WHERE project_id=? AND "
+            "(artifact_key LIKE 'page-summary:%' OR artifact_key LIKE 'snapshot-section:%')", (pid,))}
+        pages = sorted(set(pages) | {p for p in planned_pages if 'page-summary:' + p not in published})
+        missing = {s for s in planned_sections if 'snapshot-section:' + s not in published}
+        sections = [s for s in section_order() if s in set(sections) | missing]
     if scoped_peer:
         earlier &= material_snapshot.peer_versions(store, pid)
     carried = []
