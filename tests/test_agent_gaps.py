@@ -94,3 +94,41 @@ def test_quoted_queries_and_search_operators_match_by_their_words():
     assert not {t for t in terms if any(c in t for c in '"“”:') or t in ('OR', 'and', 'site', 'arxiv.org')}
     assert '德睿智药' not in terms and not any('招聘' in t for t in terms)
     assert QuestionLedger._term_match('MDR-001', '德睿智药 MDR-001 获批开展临床')
+
+
+def test_a_foundation_round_keeps_the_other_gap_counts(tmp_path):
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store = app.state.studio_store
+    project = store.get_project(pid)
+    ask, still_open = agent_gaps.find(store, project)
+    agent_gaps.mark_asked(store, pid, ask, still_open)
+    ask, still_open = agent_gaps.find(store, project, foundation=True)
+    agent_gaps.mark_asked(store, pid, ask, still_open, foundation=True)
+    counts = json.loads(store.get_state(agent_gaps.STATE + pid))
+    assert counts['site'] == 2 and counts['profile:person'] == 1
+
+
+def test_owner_added_site_pages_are_not_a_missing_site(tmp_path):
+    app, _web, _connection, pid, _runner = setup(tmp_path)
+    store = app.state.studio_store
+    profile(store, pid, list(agent_gaps.PROFILE) * 2)
+    app.state.studio_pipeline.monitor.add_page(pid, 'https://synthetic-cells.example/', '首页', 'home', 'owner')
+    assert agent_gaps.find(store, store.get_project(pid)) == ([], [])
+
+
+def test_a_failed_round_does_not_use_up_gaps(tmp_path, codex, monkeypatch):  # noqa: F811
+    app, web, connection, pid, runner = setup(tmp_path)
+    store = app.state.studio_store
+    monkeypatch.setenv('FAKE_CODEX_MODE', 'fail')
+    enable(web, pid, connection, run_now=True)
+    runner.step()
+    assert web.get(f'/api/studio/projects/{pid}/agent-auto').json()['last']['status'] == 'failed'
+    assert store.get_state(agent_gaps.STATE + pid) is None
+
+
+def test_trade_name_inside_a_term_and_bracketed_codes_stay_whole():
+    project = {'legal_name': '杭州德睿智药科技有限公司'}
+    terms = QuestionLedger._material_terms(
+        {'label': '平台进展', 'queries': ['德睿智药平台 GLP-1(RA)', 'CAR-T 细胞 -招聘，融资进展']}, project)
+    assert '德睿智药平台' in terms and 'GLP-1(RA)' in terms and '融资进展' in terms
+    assert not any(t in ('平台', 'RA', '招聘') for t in terms)

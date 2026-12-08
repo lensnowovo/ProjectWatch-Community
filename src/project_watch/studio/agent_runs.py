@@ -631,8 +631,9 @@ class AgentRunner:
         foundation = self._needs_foundation(run)
         try:
             gaps, still_open = agent_gaps.find(self.store, project, foundation=foundation)
+            gap_text = agent_gaps.instructions(gaps, project)
         except Exception:  # a gap check never stops the round
-            gaps, still_open = [], None
+            gaps, still_open, gap_text = [], None, ''
         argv = [*command, 'exec', '--ignore-user-config', '--skip-git-repo-check', '--sandbox', 'read-only',
                 '--ephemeral', '--json', '--color', 'never', '-C', str(work),
                 *[arg for tool in LOCAL_TOOLS for arg in ('--disable', tool)],
@@ -645,9 +646,10 @@ class AgentRunner:
         deadline = time.monotonic() + TIMEOUT_SECONDS
         initial = self._collect(run_id, argv, folder, deadline,
                                 auto_prompt(project_id, project['name'], name, collect_only=bool(binding),
-                                            foundation=foundation, gaps=agent_gaps.instructions(gaps, project)))
-        if still_open is not None and initial.status not in ('skipped', 'cancelled'):
-            agent_gaps.mark_asked(self.store, project_id, gaps, still_open)
+                                            foundation=foundation, gaps=gap_text))
+        # Only a round Codex actually worked through counts; a failed start or login asked nothing.
+        if still_open is not None and initial.code == 0 and initial.status in ('done', 'unknown'):
+            agent_gaps.mark_asked(self.store, project_id, gaps, still_open, foundation=foundation)
         passes = [initial]
         coverage = None
         result = initial

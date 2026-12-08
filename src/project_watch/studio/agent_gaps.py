@@ -60,7 +60,10 @@ def find(store, project, *, foundation=False):
     pid = project['id']
     found = {}
     discovery = mon.site_discovery(store, pid)
-    if not project.get('website') and discovery.get('status') not in ('found', 'dismissed'):
+    with closing(store._connect()) as db:
+        # Pages the owner added are watched as the site already, like agent_sources.website does.
+        pages = db.execute('SELECT 1 FROM studio_site_pages WHERE project_id=? LIMIT 1', (pid,)).fetchone()
+    if not project.get('website') and not pages and discovery.get('status') not in ('found', 'dismissed'):
         found['site'] = None
     if not foundation:  # the first round already asks for every background direction
         with closing(store._connect()) as db:
@@ -75,14 +78,16 @@ def find(store, project, *, foundation=False):
     return [key for key in found if asked.get(key, 0) < ROUNDS], list(found)
 
 
-def mark_asked(store, pid, keys, still_open):
+def mark_asked(store, pid, keys, still_open, *, foundation=False):
     """Count a round against each gap it asked for; resolved gaps drop out of the record.
 
     An exhausted gap that is still open keeps its count, so it is not asked again from zero.
+    A foundation round checks only the site, so the other counts stay as they were.
     """
     asked = json.loads(store.get_state(STATE + pid) or '{}')
+    kept = {key: count for key, count in asked.items() if foundation and key != 'site'}
     store.set_state(STATE + pid, json.dumps(
-        {key: asked.get(key, 0) + (key in keys) for key in still_open}, sort_keys=True))
+        {**kept, **{key: asked.get(key, 0) + (key in keys) for key in still_open}}, sort_keys=True))
 
 
 def instructions(keys, project):

@@ -179,7 +179,7 @@ def _relation_terms(target, aliases):
 
 _QUERY_WORDS = {'or', 'and', 'not', 'the', 'of', 'for', 'with', 'in', 'on', 'to', 'by', 'at'}
 # site:/intitle:/filetype: filters and -exclusions in a saved search query.
-_SEARCH_OPERATOR = re.compile(r'(?<!\S)(?:-|(?:site|intitle|inurl|intext|filetype|ext):)\S*', re.I)
+_SEARCH_OPERATOR = re.compile(r'(?<!\S)(?:-|(?:site|intitle|inurl|intext|filetype|ext):)[^\s，,。；;、]*', re.I)
 
 
 class QuestionLedger:
@@ -419,7 +419,9 @@ class QuestionLedger:
         from project_watch.studio.agent_analysis import trade_name
 
         names = {str(project.get(k) or '') for k in ('name', 'legal_name', 'short_name')}
-        names |= {trade_name(project.get(k)) for k in ('name', 'legal_name')}
+        # The trade name alone is the company, not a topic; inside a longer term ('德睿智药平台')
+        # it stays, since cutting it out would leave a generic remainder ('平台').
+        trade = {trade_name(project.get(k)) for k in ('name', 'legal_name')} - {''}
         generic = {'公司', '项目', '信息', '进展', '情况', '动态', '最新', '跟踪', '材料', '新闻', '公开'}
         terms = []
         for value in [watch['label'], *watch['queries']]:
@@ -428,12 +430,13 @@ class QuestionLedger:
             # Search syntax is not a topic: a quoted "MDR-001" never matched the news naming
             # MDR-001, and site:/OR/-exclusions matched nothing or anything.
             value = _SEARCH_OPERATOR.sub(' ', value)
-            for term in re.split(r'[\s，,。；;:：/、!?！？"“”\'‘’「」『』《》()（）\[\]【】]+', value):
+            for term in re.split(r'[\s，,。；;:：/、!?！？"“”\'‘’「」『』《》【】]+', value):
                 # A date or bare number is context, not a topic: annual-report
                 # footers must not route every page to an unrelated question.
                 # Keep mixed product identifiers such as CAR-T, JWCAR239 or 3D.
                 if (2 <= len(term) <= 60 and any(c.isalpha() for c in term)
-                        and term not in generic and term not in terms and term.casefold() not in _QUERY_WORDS):
+                        and term not in generic and term not in terms and term not in trade
+                        and term.casefold() not in _QUERY_WORDS):
                     terms.append(term)
         return terms[:12]
 
