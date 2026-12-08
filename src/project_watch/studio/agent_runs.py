@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from project_watch.studio import agent_foundation
+from project_watch.studio import agent_foundation, agent_gaps
 from project_watch.studio.settings import SettingsUnavailable
 from project_watch.studio.store import now
 
@@ -185,7 +185,7 @@ def bridge_command():
     return str(executable), ['-I', '-B', '-m', 'project_watch.studio.agent_bridge']
 
 
-def auto_prompt(project_id, project_name, server_name, *, collect_only=False, foundation=False):
+def auto_prompt(project_id, project_name, server_name, *, collect_only=False, foundation=False, gaps=''):
     analysis = ('4. 写回新闻与来源；留给已授权的模型生成摘要和分项判断。每条重要动态至少附一条已实际阅读的公开原文、'
                 '逐字摘录、URL、发布日期和真实 read_scope。text 只写摘录，不能写你自己的总结。'
                 '搜索摘要标为 summary，只能搜索到摘要就不要标成正文。保留事件日期与报道日期的区别。'
@@ -217,6 +217,7 @@ def auto_prompt(project_id, project_name, server_name, *, collect_only=False, fo
             '药监受理与审批（NMPA/CDE、FDA、EMA）、学术会议摘要与海报、论文（PubMed 等）和专利；'
             '这些写成 news 时 category 分别用 trial、paper、patent；\n'
             '   f. monitoring_scope 里每个关注点的 queries 都执行一遍。\n'
+            + gaps +
             '   重要事件尽量读原文（公告、官网、权威媒体）。跳过导航页、行情页、聚合首页和与公司无实质关系的泛泛评论。'
             'search_project 只查本机项目，不是网络搜索；没有联网工具时明确报告缺口，不编造结果。\n'
             '3. 用 submit_monitoring_batch 分批写已核验的 news 和所引 sources，不等所有栏目。'
@@ -628,6 +629,11 @@ class AgentRunner:
         python, args = bridge_command()
         prefix = f'mcp_servers.{name}'
         foundation = self._needs_foundation(run)
+        try:
+            gaps, still_open = agent_gaps.find(self.store, project, foundation=foundation)
+            gap_text = agent_gaps.instructions(gaps, project)
+        except Exception:  # a gap check never stops the round
+            gaps, still_open, gap_text = [], None, ''
         argv = [*command, 'exec', '--ignore-user-config', '--skip-git-repo-check', '--sandbox', 'read-only',
                 '--ephemeral', '--json', '--color', 'never', '-C', str(work),
                 *[arg for tool in LOCAL_TOOLS for arg in ('--disable', tool)],
@@ -640,7 +646,10 @@ class AgentRunner:
         deadline = time.monotonic() + TIMEOUT_SECONDS
         initial = self._collect(run_id, argv, folder, deadline,
                                 auto_prompt(project_id, project['name'], name, collect_only=bool(binding),
-                                            foundation=foundation))
+                                            foundation=foundation, gaps=gap_text))
+        # Only a round Codex actually worked through counts; a failed start or login asked nothing.
+        if still_open is not None and initial.code == 0 and initial.status in ('done', 'unknown'):
+            agent_gaps.mark_asked(self.store, project_id, gaps, still_open, foundation=foundation)
         passes = [initial]
         coverage = None
         result = initial

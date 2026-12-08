@@ -38,6 +38,7 @@
     "project_watch.studio.agent_runs": "Core",
     "project_watch.studio.agent_analysis": "Core",
     "project_watch.studio.agent_sources": "Core",
+    "project_watch.studio.agent_gaps": "Core",
     "project_watch.studio.agent_foundation": "Core",
     "project_watch.studio.peer_editorial": "Core",
     "project_watch.studio.agent_scope": "Core",
