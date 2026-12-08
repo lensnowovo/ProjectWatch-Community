@@ -1,6 +1,6 @@
 <a id="top"></a>
 
-> 当前源码为 0.3.1b1 发布候选（Windows x64 公开测试版），尚未取得发布批准。下方下载链接指向既有公开版本，不代表本候选已发布。
+> Windows x64 公开预览版 0.3.1b1 现可下载。安装包和校验清单见[版本页](https://github.com/lensnowovo/ProjectWatch-Community/releases/tag/v0.3.1b1)。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/hero-dark.svg">
@@ -8,18 +8,18 @@
 </picture>
 
 <p align="center">
-  <a href="https://github.com/lensnowovo/ProjectWatch-Community/releases/tag/v0.2.0rc3-preview.1"><img alt="Windows 预览版 0.2.0rc3" src="https://img.shields.io/badge/release-0.2.0rc3%20preview-9a7838?style=flat-square"></a>
+  <a href="https://github.com/lensnowovo/ProjectWatch-Community/releases/tag/v0.3.1b1"><img alt="Windows 预览版 0.3.1b1" src="https://img.shields.io/badge/release-0.3.1b1%20preview-9a7838?style=flat-square"></a>
   <img alt="内置 Python 3.13.17" src="https://img.shields.io/badge/python-3.13.17-15171c?style=flat-square">
   <img alt="Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-15171c?style=flat-square">
   <a href="LICENSE"><img alt="许可：社区使用许可 1.0（source-available）" src="https://img.shields.io/badge/license-source--available-686257?style=flat-square"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/lensnowovo/ProjectWatch-Community/releases/tag/v0.2.0rc3-preview.1"><b>Windows 预览版与下载清单</b></a> ·
+  <a href="https://github.com/lensnowovo/ProjectWatch-Community/releases/tag/v0.3.1b1"><b>Windows 预览版与下载清单</b></a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="docs/developer-architecture.md">架构</a> ·
   <a href="docs/developer-known-limitations.md">已知边界</a> ·
-  <a href="docs/releases/0.2.0rc3-preview.1.md">版本说明</a>
+  <a href="https://github.com/lensnowovo/ProjectWatch-Community/releases/tag/v0.3.1b1">版本说明</a>
 </p>
 
 <br>
@@ -29,8 +29,8 @@
 它跑在你自己的电脑上，用你自己的模型与搜索配置。分析尽量附带来源，缺失信息保留为空；模型输出仍可能出错，重要结论请查看原始材料。
 
 > [!NOTE]
-> 本次版本为 **0.2.0rc3 Windows x64 公开预览版**，维护者 **qzqzqz** 已授权发布；以[指定版本页](https://github.com/lensnowovo/ProjectWatch-Community/releases/tag/v0.2.0rc3-preview.1)实际列出的资产为准。已有分析实现保留，不依赖另一个私有分析包。
-> 安装器未签名，Mac 新版本暂缓。真实分析质量、新闻发现时效、独立用户首次使用和连续 48 小时观察尚未验证。旧版曾混写不同产品的审批范围，本版尚无真实测试证明该质量问题已消除；离线区间记录与展示也尚未实现。详见[本版限制与验收范围](docs/releases/0.2.0rc3-preview.1.md)。没有 Key 时可看界面，不能进行真实模型分析。
+> **0.3.1b1** 支持 Agent、API 和混合模式。混合模式在建项前显示公司候选和匹配度。选定主体后开始监控。
+> Windows 安装器未签名。macOS 用户安装包和真实模型效果复测未纳入本轮。验证范围见[版本说明](https://github.com/lensnowovo/ProjectWatch-Community/releases/tag/v0.3.1b1)。
 
 <br>
 
@@ -69,16 +69,16 @@
 
 ## 快速开始
 
-### 普通用户版：Windows 0.2.0rc3 公开预览
+### 普通用户版 · Windows 0.3.1b1 公开预览
 
-在[本版 Release](https://github.com/lensnowovo/ProjectWatch-Community/releases/tag/v0.2.0rc3-preview.1)查看 `ProjectWatch-Setup.exe`、校验清单和对应源码附件；这不是稳定版。
-资产未列出时不要改用不明安装包。已知分析错误与未覆盖项见[版本说明](docs/releases/0.2.0rc3-preview.1.md)。
+在[本版 Release](https://github.com/lensnowovo/ProjectWatch-Community/releases/tag/v0.3.1b1)下载 `ProjectWatch-Setup.exe`，并查看 SHA-256 校验清单和对应源码。
+
 如需让自己的 Agent 排查或贡献修复，请先读[贡献入口](CONTRIBUTING.md)。
 
 | 平台 | 本轮状态 |
 | --- | --- |
-| Windows x64 | 自带 Python 的标准安装器（不再附带 Node / DSH；监控与分析直接调用你配置的模型）；已完成本版隔离安装、升级和恢复验证，独立用户验收仍未完成 |
-| Apple Silicon Mac（M 系列） | 本次 rc3 新版本暂缓；旧 Release 中的 Mac 资产不代表本版已验收 |
+| Windows x64 | 自带 Python 的标准安装器，已验证隔离安装和升级 |
+| Apple Silicon Mac（M 系列） | 本次无新安装包 |
 | Intel Mac | 本次不提供新用户包，不把历史候选当已验证版本 |
 
 本轮只更新指定版本的 Windows 资产，保留旧版本与旧 Mac 包。支持范围见 [支持矩阵](docs/release-support-matrix.md)。
