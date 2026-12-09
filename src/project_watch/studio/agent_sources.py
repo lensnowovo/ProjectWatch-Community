@@ -28,13 +28,20 @@ _OFFICIAL = re.compile(r'官网|官方网站|公司官网|公司介绍|关于我
 _PASS = ('request_outcome_unknown', 'request_budget', 'project_paused')
 
 
-def names_for(project):
-    """Trade name first (announcements use it), then registered names; at least three characters."""
-    from project_watch.studio.agent_analysis import trade_name
+def names_for(project, store=None):
+    """Trade name first (announcements use it), then registered names; at least three characters.
+
+    With the store, Latin brand names the saved sources pair with the company name come last
+    (an official site in English carries only those).
+    """
+    from project_watch.studio.agent_analysis import brand_aliases, trade_name
     from project_watch.studio.pipeline import company_names
 
     short = [trade_name(project.get(key)) for key in ('legal_name', 'name')]
-    return [n for n in dict.fromkeys([*short, *company_names(project)]) if n and len(n) >= 3]
+    names = [n for n in dict.fromkeys([*short, *company_names(project)]) if n and len(n) >= 3]
+    if store is not None and project.get('id'):
+        names += [b for b in brand_aliases(store, project['id'], names) if b not in names]
+    return names
 
 
 def _save(store, pid, source_key, version, *, title, url, published_at, text, website):
@@ -279,7 +286,7 @@ def collect(pipeline, execution, settings):
         return saved
     pid = execution.job['project_id']
     project = execution.store.get_project(pid) or {}
-    names = names_for(project)
+    names = names_for(project, execution.store)
     evidence, outcome = [], {}
     if names:
         _, http, _, _ = pipeline.tools(settings, execution=execution)

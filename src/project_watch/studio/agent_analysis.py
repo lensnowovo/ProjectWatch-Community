@@ -379,6 +379,55 @@ def trade_name(legal_name):
     return name if len(name) >= 3 and not _TRADE.fullmatch(name) and not _GENERIC.search(name) else ''
 
 
+_LATIN = r'([A-Za-z][A-Za-z0-9&.\- ]{1,28}[A-Za-z0-9])'
+_ENTITY = re.compile(r'\b(?:co|ltd|inc|limited|corp|corporation|company|group|holdings?|llc|plc|gmbh)\b\.?', re.I)
+BRAND_LIMIT = 2
+
+
+def brand_aliases(store, pid, names):
+    """Latin brand names the company's own saved sources pair with its Chinese name.
+
+    '德睿智药（MindRank）' appears in partner announcements and news; without it the official
+    site mindrank.ai and every English-titled source were rejected as another company's.
+    Only the bracketed pairing counts, not a co-mention.
+    """
+    names = [n for n in dict.fromkeys(names) if n and len(n) >= 3 and not n.isascii()]
+    if not names:
+        return []
+    joined = '|'.join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    pattern = re.compile(rf'(?:{joined})\s*[（(]\s*{_LATIN}\s*[)）]|{_LATIN}\s*[（(]\s*(?:{joined})\s*[)）]')
+    found = Counter()
+    with closing(store._connect()) as db:
+        texts = [row[0] or '' for row in db.execute(
+            "SELECT title || ' ' || coalesce(snippet,'') FROM studio_items WHERE project_id=? AND relevant=1", (pid,))]
+        for (record,) in db.execute(
+                "SELECT v.record FROM studio_evidence_heads h JOIN studio_evidence_versions v ON v.id=h.evidence_version_id "
+                "WHERE h.project_id=? AND v.visibility='public'", (pid,)):
+            evidence = json.loads(record)
+            texts += [str(part.get('text') or '')[:6000] for part in evidence.get('parts') or ()]
+    for text in texts:
+        for match in pattern.finditer(text):
+            brand = (match.group(1) or match.group(2) or '').strip(' .-')
+            # Abbreviations (AI, CRO) and English legal names are not a brand to match on.
+            if len(brand) >= 4 and not _ENTITY.search(brand) and not brand.isupper():
+                found[brand] += 1
+    return [brand for brand, _ in found.most_common(BRAND_LIMIT)]
+
+
+def official_hosts(store, project):
+    """Hosts of the company's own site: the configured website or the adopted official site."""
+    from project_watch.studio import monitor as mon
+
+    urls = [project.get('website') or '', mon.site_discovery(store, project['id']).get('url') or '']
+    found = mon.site_discovery(store, project['id']).get('status') == 'found'
+    hosts = []
+    for index, url in enumerate(urls):
+        host = (urlsplit(url).hostname or '').removeprefix('www.') if url else ''
+        if host and (index == 0 or found) and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
 def profile_hits(store, pid, materials):
     """Company background first, then company news newest first; each cites its admitted version."""
     background, news = [], []
@@ -418,13 +467,18 @@ def build_profile(pipeline, execution, llm, context):
     pid = execution.job['project_id']
     project = execution.store.get_project(pid)
     hits = profile_hits(execution.store, pid, context['materials'])
+    hosts = []
     if project:
+        from project_watch.studio.agent_sources import names_for
+
         short = {trade_name(project.get(key)) for key in ('legal_name', 'name')} - {''}
-        project = {**project, 'aliases': [*(project.get('aliases') or ()), *sorted(short)]}
+        brands = brand_aliases(execution.store, pid, names_for(project))
+        project = {**project, 'aliases': [*(project.get('aliases') or ()), *sorted(short), *brands]}
+        hosts = official_hosts(execution.store, project)
     if not project or not hits:
         return {'status': 'no_sources', 'facts': 0, 'published': False}
     result = build_public_profile(project, SimpleNamespace(has_search=False), llm, hits, evidence=pipeline.evidence,
-                                  keep_order=True)
+                                  keep_order=True, own_hosts=hosts)
     current = execution.store.get_public_profile(pid) or {}
     valid = (current.get('dependency') or {}).get('status') == 'current'
     if valid and result['facts']:

@@ -220,7 +220,7 @@ def company_trials(project: dict, items: list[dict]) -> list[dict]:
 
 
 def build_public_profile(project: dict, collectors, llm, existing: list[dict], *, evidence=None,
-                         keep_order: bool = False) -> dict:
+                         keep_order: bool = False, own_hosts=()) -> dict:
     from project_watch.studio.pipeline import company_names
 
     name = project.get("legal_name") or project["name"]
@@ -242,7 +242,10 @@ def build_public_profile(project: dict, collectors, llm, existing: list[dict], *
         excerpt = str(hit.get("body") or hit.get("snippet") or "")[:4000]
         if not safe_url(url) or url in seen or not excerpt:
             continue
-        if not any(n and n in compact(title + excerpt) for n in names):
+        # The company's own site speaks of "we" and "about us" without repeating its name.
+        host = (urlsplit(url).hostname or "").removeprefix("www.")
+        own = any(host == h or host.endswith("." + h) for h in own_hosts)
+        if not own and not any(n and n in compact(title + excerpt) for n in names):
             continue
         seen.add(url)
         marker = f"P{len(sources) + 1}"
