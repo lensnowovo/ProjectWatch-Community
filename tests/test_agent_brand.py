@@ -26,14 +26,22 @@ def test_a_bracketed_latin_name_beside_the_company_name_becomes_a_brand(tmp_path
     store = app.state.studio_store
     with closing(store._connect()) as db, db:
         db.execute("UPDATE studio_projects SET legal_name='杭州合成智药科技有限公司' WHERE project_id=?", (pid,))
-    excerpt(store, pid, 'agent-background:1', 'https://news.example/1', '与杭州合成智药科技有限公司（SynthRank，以下简称“合成智药”）达成合作')
-    excerpt(store, pid, 'agent-background:2', 'https://news.example/2', '合成智药（SynthRank）宣布完成融资；合成智药（AI）平台；合成智药（Synth Co., Ltd）')
-    # A co-mention is not a pairing.
-    excerpt(store, pid, 'agent-background:3', 'https://news.example/3', '合成智药与 OtherBio 签约')
+    excerpt(store, pid, 'agent-background:1', 'https://news.example/1',
+            '与杭州合成智药科技有限公司（SynthRank Inc.，以下简称“合成智药”）达成合作；合成智药（SynthRank）')
     project = store.get_project(pid)
+    # One source is not enough: a single bracket can hold anything.
+    assert 'SynthRank' not in agent_sources.names_for(project, store)
+    excerpt(store, pid, 'agent-background:2', 'https://news.example/2',
+            'SynthRank（合成智药）宣布完成融资；合成智药（AI）平台；合成智药（Synth Ltd）')
+    # Places, stages, product codes, addresses, tickers and sentence fragments are never brands.
+    for n, text in enumerate(['合成智药（Shanghai）', '合成智药（Phase II）', '合成智药（Syn-001）', '合成智药（www.synth.example）',
+                              '合成智药（NASDAQ: SYN）', 'Partnership between Big Pharma and Synth（合成智药）']):
+        for copy in range(2):
+            excerpt(store, pid, f'agent-background:x{n}{copy}', f'https://news.example/x{n}{copy}', text)
     names = agent_sources.names_for(project, store)
-    assert names[-1] == 'SynthRank' and 'OtherBio' not in names and 'AI' not in names
-    assert not any('Ltd' in n for n in names)
+    assert names[-1] == 'SynthRank' and names.count('SynthRank') == 1
+    assert not set(names) & {'AI', 'Synth', 'Shanghai', 'Phase II', 'Syn-001', 'www.synth.example', 'NASDAQ: SYN'}
+    assert not any('Pharma' in n or 'Partnership' in n for n in names)
     assert 'SynthRank' not in agent_sources.names_for(project)  # without the store: registered names only
 
 
@@ -48,6 +56,9 @@ def test_official_hosts_come_from_the_website_or_an_adopted_site(tmp_path):
     assert agent_analysis.official_hosts(store, project) == ['synth.example']
     assert agent_analysis.official_hosts(store, {**project, 'website': 'https://own.example/'}) == [
         'own.example', 'synth.example']
+    # A platform page is never the company's own site, whoever entered it.
+    assert agent_analysis.official_hosts(store, {**project, 'website': 'https://mp.weixin.qq.com/s/abc'}) == [
+        'synth.example']
 
 
 def test_the_profile_reads_the_companys_own_pages_without_its_name():

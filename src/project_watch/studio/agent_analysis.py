@@ -379,23 +379,40 @@ def trade_name(legal_name):
     return name if len(name) >= 3 and not _TRADE.fullmatch(name) and not _GENERIC.search(name) else ''
 
 
-_LATIN = r'([A-Za-z][A-Za-z0-9&.\- ]{1,28}[A-Za-z0-9])'
-_ENTITY = re.compile(r'\b(?:co|ltd|inc|limited|corp|corporation|company|group|holdings?|llc|plc|gmbh)\b\.?', re.I)
+_LATIN = r'([A-Za-z][A-Za-z0-9&.,\- ]{1,40}[A-Za-z0-9.])'
+_ENTITY = re.compile(r'(?:[\s,]+(?:co|ltd|inc|limited|corp|corporation|company|group|holdings?|llc|plc|gmbh)\.?)+$', re.I)
+# Places, stages and generic words a bracket after a company name also carries.
+_NOT_BRAND = re.compile(r'^(?:china|beijing|shanghai|shenzhen|hangzhou|suzhou|guangzhou|nanjing|wuhan|chengdu|hong\s*kong|'
+                        r'phase|series|round|pre|angel|seed|ipo|nasdaq|hkex|nyse|star|ai|biotech|pharma|tech|technology|'
+                        r'the|and|holdings?)\b', re.I)
 BRAND_LIMIT = 2
+BRAND_SIGHTINGS = 2  # distinct sources that must pair the brand with the company name
+
+
+def _brand(raw):
+    """'MindRank Inc.' -> 'MindRank'; None for codes, places, stages, URLs and sentence fragments."""
+    brand = _ENTITY.sub('', raw.strip(' .-,'))
+    words = brand.split()
+    if (not 4 <= len(brand) <= 30 or len(words) > 3 or _NOT_BRAND.match(brand) or any(c.isdigit() for c in brand)
+            or not any(c.islower() for c in brand) or not any(c.isupper() for c in brand)
+            or re.search(r'[.,]', brand) or (len(words) > 1 and any(w[0].islower() for w in words))):
+        return None
+    return brand
 
 
 def brand_aliases(store, pid, names):
-    """Latin brand names the company's own saved sources pair with its Chinese name.
+    """Latin brand names the company's saved sources pair with its Chinese name, in brackets.
 
     '德睿智药（MindRank）' appears in partner announcements and news; without it the official
     site mindrank.ai and every English-titled source were rejected as another company's.
-    Only the bracketed pairing counts, not a co-mention.
+    Only the bracketed pairing counts, not a co-mention, and only from two or more sources.
     """
     names = [n for n in dict.fromkeys(names) if n and len(n) >= 3 and not n.isascii()]
     if not names:
         return []
     joined = '|'.join(re.escape(n) for n in sorted(names, key=len, reverse=True))
-    pattern = re.compile(rf'(?:{joined})\s*[（(]\s*{_LATIN}\s*[)）]|{_LATIN}\s*[（(]\s*(?:{joined})\s*[)）]')
+    # The reverse form starts at a word boundary, or it would capture the end of an English sentence.
+    pattern = re.compile(rf'(?:{joined})\s*[（(]\s*{_LATIN}\s*[)）]|(?<![A-Za-z0-9&.\-]){_LATIN}\s*[（(]\s*(?:{joined})\s*[)）]')
     found = Counter()
     with closing(store._connect()) as db:
         texts = [row[0] or '' for row in db.execute(
@@ -404,26 +421,31 @@ def brand_aliases(store, pid, names):
                 "SELECT v.record FROM studio_evidence_heads h JOIN studio_evidence_versions v ON v.id=h.evidence_version_id "
                 "WHERE h.project_id=? AND v.visibility='public'", (pid,)):
             evidence = json.loads(record)
-            texts += [str(part.get('text') or '')[:6000] for part in evidence.get('parts') or ()]
+            texts.append('\n'.join(str(part.get('text') or '')[:6000] for part in evidence.get('parts') or ()))
     for text in texts:
+        seen = set()
         for match in pattern.finditer(text):
-            brand = (match.group(1) or match.group(2) or '').strip(' .-')
-            # Abbreviations (AI, CRO) and English legal names are not a brand to match on.
-            if len(brand) >= 4 and not _ENTITY.search(brand) and not brand.isupper():
-                found[brand] += 1
-    return [brand for brand, _ in found.most_common(BRAND_LIMIT)]
+            brand = _brand(match.group(1) or match.group(2) or '')
+            if brand:
+                seen.add(brand)
+        found.update(seen)  # one per source
+    return [brand for brand, count in found.most_common() if count >= BRAND_SIGHTINGS][:BRAND_LIMIT]
 
 
 def official_hosts(store, project):
-    """Hosts of the company's own site: the configured website or the adopted official site."""
-    from project_watch.studio import monitor as mon
+    """Hosts of the company's own site: the configured website or the adopted official site.
 
-    urls = [project.get('website') or '', mon.site_discovery(store, project['id']).get('url') or '']
-    found = mon.site_discovery(store, project['id']).get('status') == 'found'
+    Platform hosts (WeChat, LinkedIn, site builders, registries) are never the company's own.
+    """
+    from project_watch.studio import monitor as mon
+    from project_watch.studio import sitewatch as sw
+
+    discovery = mon.site_discovery(store, project['id'])
+    urls = [project.get('website') or '', discovery.get('url') or '' if discovery.get('status') == 'found' else '']
     hosts = []
-    for index, url in enumerate(urls):
+    for url in urls:
         host = (urlsplit(url).hostname or '').removeprefix('www.') if url else ''
-        if host and (index == 0 or found) and host not in hosts:
+        if host and not sw._not_official(host) and host not in hosts:
             hosts.append(host)
     return hosts
 

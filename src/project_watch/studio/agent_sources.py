@@ -139,7 +139,8 @@ def filings(pipeline, execution, http, project, names):
 
     pid = project['id']
     hits, errors = {}, []
-    for query in names[:2]:
+    # Registered and trade names only: a learned Latin brand is a filter, not another search.
+    for query in [n for n in names if n in names_for(project)][:2]:
         try:
             # Full-text search splits the query into words (a name matched hundreds of filings about
             # other companies); relevance order surfaces exact mentions, and only those are kept.
