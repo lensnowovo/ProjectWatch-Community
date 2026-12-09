@@ -34,3 +34,41 @@ def test_a_provenance_date_matching_the_source_publication_is_not_a_claim():
     assert _supported_text('2024年10月报道中，张龙为联合创始人', ['联合创始人张龙'], published=['2024-10-12'])[1] == 0
     # Another month than the publication is an unsupported date.
     assert _supported_text('2024年9月报道中，张龙为联合创始人', ['联合创始人张龙'], published=['2024-10-12']) == ('', 1)
+
+
+def test_a_dollar_amount_in_a_chinese_fact_is_checked():
+    assert _supported_text('公司完成$50M B轮融资', ['unrelated text 123']) == ('', 1)
+    assert _supported_text('融资€80M', ['raised €80M'])[1] == 0
+    assert _supported_text('融资€80M', ['raised €90M']) == ('', 1)
+    # An amount the normaliser cannot place must appear literally.
+    assert _supported_text('完成$5MM融资', ['other']) == ('', 1)
+    assert _supported_text('完成$5MM融资', ['raised $5MM'])[1] == 0
+    assert _supported_text('完成5200万美元B轮', ['raised US$52M'])[1] == 0
+
+
+def test_month_and_day_values_are_exact():
+    assert {(Decimal('5'), '月'), (Decimal('2021'), '年')} <= {(v, u) for v, u, *_ in _figures('2021 May')}
+    assert (Decimal('15'), '日', '', False) in set(_figures('15 March 2023'))
+    assert (Decimal('3'), '月', '', False) in set(_figures('March 15, 2023'))
+    assert (Decimal('32'), '日', '', False) not in set(_figures('March 32, 2023'))
+
+
+def test_decimals_versions_verbs_and_line_breaks_are_not_dates():
+    assert _supported_text('2023年6月完成融资', ['revenue of RMB 2023.6 million']) == ('', 1)
+    assert _supported_text('2021年5月发布', ['version 2021.05']) == ('', 1)
+    assert _supported_text('2021年5月成立', ['Revenue in 2021 may be restated']) == ('', 1)
+    assert _supported_text('2021年3月成立', ['Founded in 2021\nMarch 2022: Series A']) == ('', 1)
+
+
+def test_an_english_negation_is_not_support():
+    assert _supported_text('融资500万美元', ['the company did not raise $5M']) == ('', 1)
+
+
+def test_a_company_announcement_date_is_still_a_claim():
+    from project_watch.studio.public_profile import _supported_occurrence_date
+
+    # The source published in December reports an older event; "12月公告启动" is not provenance.
+    assert _supported_text('2025年12月公告启动III期临床', ['公司已于2024年3月启动III期临床'],
+                           published=['2025-12-03']) == ('', 1)
+    assert _supported_text('2025年12月报道中，公司启动III期', ['公司启动III期'], published=['2025-12-03'])[1] == 0
+    assert _supported_occurrence_date('2025-12', ['公司于2025年12月公告完成融资']) == '2025-12'

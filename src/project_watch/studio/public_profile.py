@@ -45,9 +45,12 @@ _CALENDAR = re.compile(
     r'(?:年(?:(?P<cn_month>[0-9]{1,2})月'
     r'(?:(?P<cn_day>[0-9]{1,2})日|(?P<part>初|上旬|中旬|下旬|底|末))?)?'
     r'|[-/](?P<iso_month>[0-9]{1,2})(?:[-/](?P<iso_day>[0-9]{1,2}))?)(?![0-9])')
-# "据2026年1月报道", and the shorter "2024年10月报道中" / "（2026-11-30报道）" a reply adds as provenance.
-_REPORT_TIME = re.compile(r'(?:(?:据|根据|截至)\s*)?(?P<reported>' + _CALENDAR.pattern
-                          + r')\s*(?:的)?(?:报道|公告|披露)(?:中|时点|时)?')
+_REPORT_TIME = re.compile(r'(?:据|根据|截至)\s*(?P<reported>' + _CALENDAR.pattern + r')\s*(?:的)?报道')
+# Provenance a reply adds to a fact: "2024年10月报道中", "（2026-11-30报道）". Media reporting only, with
+# at least a month: a company's own "2025年12月公告…" is often the event itself and stays checked.
+_MONTH_DATE = r'(?:19|20)[0-9]{2}(?:年[0-9]{1,2}月(?:[0-9]{1,2}日)?|[-/][0-9]{1,2}(?:[-/][0-9]{1,2})?)'
+_PROVENANCE = re.compile(r'(?<![0-9])(?P<reported>' + _MONTH_DATE + r')\s*(?:的)?(?:媒体)?报道(?:中|时点|时)?'
+                         r'|[（(]\s*(?P<bracketed>' + _MONTH_DATE + r')\s*(?:报道|公告|披露)\s*[)）]')
 _REPORT_FIELD = re.compile(r'(?:发布日期|发布时间|报道日期|发表于|发布于|报道于)\s*[:：]?\s*' + _CALENDAR.pattern)
 
 
@@ -79,12 +82,12 @@ def _without_supported_report_time(text: str, published: list[str]) -> str:
     days = [_calendar_value(day) for value in published if (day := publication_day(value))]
 
     def replace(match):
-        wanted = _calendar_value(match['reported'])
+        wanted = _calendar_value(match['reported'] or match.groupdict().get('bracketed') or '')
         # Mask only this explicit reporting qualifier for numeric checking;
         # repeated digits in the fact's actual assertion remain checked.
         return ' ' * len(match[0]) if any(_date_covers(wanted, day) for day in days) else match[0]
 
-    return _REPORT_TIME.sub(replace, text)
+    return _PROVENANCE.sub(replace, _REPORT_TIME.sub(replace, text))
 
 
 def _supported_occurrence_date(value: str, contexts: list[str]) -> str:
@@ -100,7 +103,10 @@ def _supported_occurrence_date(value: str, contexts: list[str]) -> str:
 
 def _figures(text: str):
     """Complete decimal/unit tokens in one source, not semantic entailment."""
+    amounts = [m.span() for m in _EN_AMOUNT.finditer(text)]
     for match in _FIGURE.finditer(text):
+        if any(start <= match.start() < end for start, end in amounts):
+            continue
         after = text[match.end():]
         if after[:1].isascii() and after[:1].isalpha():
             continue  # Identifier digits are not monetary or quantity assertions.
@@ -119,35 +125,54 @@ def _figures(text: str):
 
 # "$7M", "US$52 million", "RMB 300 million": the scale word follows the number, so the
 # identifier rule above skips it. Normalised like "700万美元", so either wording matches.
-_EN_AMOUNT = re.compile(r'(?<![\w.])(US\$|HK\$|\$|USD|RMB|CNY|HKD|EUR|€|¥)\s?(\d+(?:,\d{3})*(?:\.\d+)?)\s?'
-                        r'(million|billion|thousand|mn|bn|m|b|k)\b', re.I)
+# The guard is ASCII only: "完成$50M" must parse, or the fact's amount would go unchecked.
+_EN_AMOUNT = re.compile(r'(?<![A-Za-z0-9.])(US\$|HK\$|\$|USD|RMB|CNY|HKD|EUR|€)\s?(\d+(?:,\d{3})*(?:\.\d+)?)'
+                        r'(?:\s?(million|billion|thousand|mn|bn|mm|m|b|k)(?![A-Za-z0-9-]))?', re.I)
+_EN_CURRENCY = {'€': 'EUR', 'eur': 'EUR'}
+_EN_NEGATED = re.compile(r'\b(?:not|never|no|denied|denies|deny|without)\b[^.;:\n]{0,24}$', re.I)
 _EN_MONTHS = {m: i for i, names in enumerate((
-    ('jan', 'january'), ('feb', 'february'), ('mar', 'march'), ('apr', 'april'), ('may',), ('jun', 'june'),
-    ('jul', 'july'), ('aug', 'august'), ('sep', 'sept', 'september'), ('oct', 'october'), ('nov', 'november'),
-    ('dec', 'december')), 1) for m in names}
+    ('Jan', 'January'), ('Feb', 'February'), ('Mar', 'March'), ('Apr', 'April'), ('May',), ('Jun', 'June'),
+    ('Jul', 'July'), ('Aug', 'August'), ('Sep', 'Sept', 'September'), ('Oct', 'October'), ('Nov', 'November'),
+    ('Dec', 'December')), 1) for m in names}
 _EN_MONTH = '|'.join(sorted(_EN_MONTHS, key=len, reverse=True))
-# "May 2021", "March 15, 2023", "2021 May" (a site's timeline) and "2021.05".
-_EN_DATE = re.compile(r'\b(' + _EN_MONTH + r')\.?\s+(?:(\d{1,2}),?\s+)?((?:19|20)\d{2})\b'
-                      r'|(?<![\w.])((?:19|20)\d{2})(?:\.(\d{1,2})(?![\w.])|\s+(' + _EN_MONTH + r')\b)', re.I)
+# Capitalised month names only ("2021 may be restated" is not May), never across a line break:
+# "May 2021", "March 15, 2023", "15 March 2023", "2021 May" (a site's timeline), "2021.05".
+_EN_DATE = re.compile(
+    r'\b(?:(?P<d1>\d{1,2})[ \t]+)?(?P<m1>' + _EN_MONTH + r')\.?[ \t]+(?:(?P<d2>\d{1,2}),?[ \t]+)?(?P<y1>(?:19|20)\d{2})\b'
+    r'|(?<![\w.])(?P<y2>(?:19|20)\d{2})(?:\.(?P<n2>0[1-9]|1[0-2])(?:\.(?P<d3>\d{1,2}))?(?![\d.]|\s*(?:%|million|billion|万|亿))'
+    r'|[ \t]+(?P<m2>' + _EN_MONTH + r')\b)')
 
 
 def _english_figures(text: str):
     for match in _EN_AMOUNT.finditer(text):
-        before = re.split(r'[，。；;!?！？\n]', text[:match.start()])[-1][-24:]
-        value, unit, currency = normalize_amount(Decimal(match[2].replace(',', '')), match[3], match[1])
-        if currency:
-            yield value, unit, currency, bool(_NEGATED.search(before))
-    for match in _EN_DATE.finditer(text):
-        # "May 2021" / "2021.05" carry the same year and month as "2021年5月".
-        if match[1]:
-            year, month = match[3], _EN_MONTHS[match[1].lower()]
+        before = text[max(0, match.start() - 100):match.start()]
+        clause = re.split(r'[，。；;!?！？\n]', before)[-1][-24:]
+        negated = bool(_NEGATED.search(clause) or _EN_NEGATED.search(clause))
+        value = Decimal(match[2].replace(',', ''))
+        code = _EN_CURRENCY.get(match[1].lower(), match[1])
+        if match[3]:
+            value, unit, currency = normalize_amount(value, match[3], code)
         else:
-            year, month = match[4], int(match[5]) if match[5] else _EN_MONTHS[match[6].lower()]
-        if 1 <= month <= 12:
-            yield Decimal(year), '年', '', False
-            yield Decimal(month), '月', '', False
-            if match[2]:
-                yield Decimal(match[2]), '日', '', False
+            value, unit, currency = normalize_amount(value, '', code)
+        # An amount the normaliser cannot place still counts, as its literal form: a fact's
+        # "$5MM" or "€80" must appear the same way in a source, never pass unchecked.
+        yield value, unit or ('raw:' + (match[3] or '')), currency or code.upper(), negated
+    for match in _EN_DATE.finditer(text):
+        if match['m1']:
+            year, month, day = match['y1'], _EN_MONTHS[match['m1']], match['d1'] or match['d2']
+        else:
+            prefix = text[max(0, match.start() - 12):match.start()]
+            if match['n2'] and re.search(r'(?:\bv|version|ver\.?|release)\s*$', prefix, re.I):
+                continue  # "version 2021.05" is a number, not a month
+            year, month, day = match['y2'], int(match['n2']) if match['n2'] else _EN_MONTHS[match['m2']], match['d3']
+        try:
+            date(int(year), month, int(day) if day else 1)
+        except ValueError:
+            continue
+        yield Decimal(year), '年', '', False
+        yield Decimal(month), '月', '', False
+        if day:
+            yield Decimal(day), '日', '', False
 
 
 def _supported_text(text: str, contexts: list[str], *, published: list[str] | None = None) -> tuple[str, int]:
