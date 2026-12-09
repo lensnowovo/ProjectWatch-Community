@@ -108,7 +108,8 @@ def instructions(keys, project):
     if kinds:
         queries = '、'.join(f'“{q.format(name=name, legal=legal)}”' for kind in kinds for q in PROFILE[kind][2])
         lines.append('公司档案缺少' + '、'.join(PROFILE[kind][0] for kind in kinds) + f'：至少查询 {queries}，'
-                     '优先官网、公告、权威媒体的人物介绍与融资报道，用 background（direction=company）保存逐字原文，不限窗口期。')
+                     '优先官网、公告、权威媒体的人物介绍与融资报道，用 background（direction=company）保存逐字原文，不限窗口期；'
+                     '摘录要连同写出公司名称（中文名或品牌名）的那句一起保存，否则无法确认说的是这家公司。')
     directions = [key.split(':', 1)[1] for key in keys if key.startswith('direction:')]
     if directions:
         lines.append('以下方面的页面一直没有足够材料：' + '；'.join(f'{DIRECTIONS[d]}（direction={d}）' for d in directions) +

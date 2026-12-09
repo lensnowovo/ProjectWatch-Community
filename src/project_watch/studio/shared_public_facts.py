@@ -313,12 +313,44 @@ def prepare(pipeline, execution, llm, context, *, targets=None):
             page_points.extend(point for value in repaired.values() if isinstance(value, list) for point in value)
         pages_covered = [local_refs[ref] for ref in pages_covered]
         page_points = [{**point, 'refs': [local_refs[ref] for ref in point['refs']]} for point in page_points]
+    judgment_points = [point for _, result in completed for point in result['judgments']]
+    page_points += borrowed(pages, page_points, judgment_points, local_refs if scoped else None)
     execution.checkpoint_chunked(RESULT, {**current,
         'judgments_covered': [ref for (_, judgments, _), result in completed
                               if result['judgments_complete'] for ref in judgments],
         'pages_covered': pages_covered,
-        'judgment_points': [point for _, result in completed for point in result['judgments']],
+        'judgment_points': judgment_points,
         'page_points': page_points})
+
+
+BORROW = {'chain': 'chain', 'industry': 'industry', 'technology': 'technology'}  # page -> judgment of that subject
+
+
+def borrowed(pages, page_points, judgment_points, local_refs=None):
+    """Grounded judgment facts for a requested page the reply wrote no facts for.
+
+    A live reply filed five supply-chain facts under the chain judgment and none under the chain
+    page, so the page stayed unwritten round after round. The facts and their verified quotes are
+    the same; the page review still checks them against the full sources.
+    """
+    from project_watch.studio import page_drafting
+
+    filled = {point['section'] for point in page_points}
+    out = []
+    for page in pages:
+        if page in filled or page not in BORROW:
+            continue
+        for point in judgment_points:
+            refs = point.get('refs') or []
+            if point.get('section') != BORROW[page] or not refs:
+                continue
+            if local_refs is not None:
+                if not all(ref in local_refs for ref in refs):
+                    continue  # cites a source outside this page's selection
+                refs = [local_refs[ref] for ref in refs]
+            out.append({'section': page, 'field': page_drafting.FIELD, 'text': point['text'], 'refs': refs,
+                        'weight': point.get('weight') or 'medium'})
+    return out
 
 
 def page_pack(execution):
