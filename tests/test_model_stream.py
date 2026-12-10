@@ -436,3 +436,54 @@ def test_the_counts_do_not_change_which_breaks_are_resent():
     plain = {k: v for k, v in data.items() if not k.endswith(('_chars', '_pct'))}
     data['headers_ms'] = plain['headers_ms'] = 5
     assert cut_stream(data) == cut_stream(plain) is True
+
+
+def runaway(loop=' \n\n', events=20_000):
+    """A live reply: a short JSON start, then blank lines until the 131,072-token cap."""
+    return (event({'content': '{"judgments":[{"text":"合成判断"'}) + event({'content': loop}) * events
+            + event({}, 'length') + b'data: [DONE]\n\n')
+
+
+class Counted(Stream):
+    lines = 0
+
+    def readline(self, size=-1):
+        Counted.lines += 1
+        return super().readline(size)
+
+
+def test_a_runaway_reply_is_stopped_early_and_recorded_as_cut_off():
+    Counted.lines = 0
+    data = json.loads(read_completion(Counted(runaway()), 10_000_000, lambda n: None))
+    assert data['choices'][0]['finish_reason'] == 'length'
+    assert data['runaway_stopped']['channel'] == 'content' and data['runaway_stopped']['chars'] < 30_000
+    assert Counted.lines < 2 * 10_000 + 10  # stopped after ~20k characters, not the 60k streamed
+    assert data['choices'][0]['message']['content'].startswith('{"judgments"')
+
+
+def test_long_varied_or_short_repeated_replies_are_read_in_full():
+    import random
+    rng = random.Random(7)
+    varied = ''.join(rng.choice('abcdefghij合成判断，。 ') for _ in range(60_000))
+    long_reply = (b''.join(event({'content': varied[i:i + 50]}) for i in range(0, len(varied), 50))
+                  + event({}, 'stop') + b'data: [DONE]\n\n')
+    data = json.loads(read_completion(Stream(long_reply), 10_000_000, lambda n: None))
+    assert data['choices'][0]['message']['content'] == varied and 'runaway_stopped' not in data
+    short = runaway(events=5_000)  # 15k blank characters: under one window, the provider's own end stands
+    data = json.loads(read_completion(Stream(short), 10_000_000, lambda n: None))
+    assert data['choices'][0]['finish_reason'] == 'length' and 'runaway_stopped' not in data
+
+
+def test_a_runaway_reply_is_a_named_result_replayed_not_resent(tmp_path, monkeypatch):
+    store, _, job = setup(tmp_path)
+    execution = JobExecution(store, job)
+    opened = fake_network(monkeypatch, runaway())
+    options = job_structured_options(execution, config())
+    for _ in range(2):
+        http = execution.http(Http(urllib_transport()), lambda u: ('model', 'synthetic'))
+        with pytest.raises(ModelError, match='陷入重复') as error:
+            LLM(config(), http, json_options=options).json('s', 'u')
+        assert error.value.code == 'model_output_truncated'
+    assert len(opened) == 1
+    with closing(store._connect()) as db:
+        assert db.execute('SELECT status FROM studio_job_calls').fetchone()[0] == 'completed'

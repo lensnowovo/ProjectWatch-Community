@@ -35,6 +35,22 @@ def _tail_unique_pct(parts, window=4000, size=20):
     return round(100 * len(set(pieces)) / len(pieces)) if pieces else None
 
 
+# A reply whose latest RUNAWAY_WINDOW characters are almost all one repeated piece has
+# stopped saying anything: a live round spent 24 minutes reading 131,072 tokens of blank
+# lines to the output cap. Reading stops there and the reply counts as cut off.
+RUNAWAY_WINDOW = 16_000
+RUNAWAY_CHECK_EVERY = 4_000
+RUNAWAY_UNIQUE_PCT = 3
+
+
+def _runaway(parts):
+    """Whether the tail of a channel is a loop (checked against a full window only)."""
+    if sum(map(len, parts)) < RUNAWAY_WINDOW + RUNAWAY_CHECK_EVERY:
+        return False
+    unique = _tail_unique_pct(parts, window=RUNAWAY_WINDOW)
+    return unique is not None and unique <= RUNAWAY_UNIQUE_PCT
+
+
 def _joined(parts):
     """The streamed text; emoji halves sent in separate events are paired back into one character."""
     text = ''.join(parts)
@@ -69,6 +85,7 @@ def _read(response, limit, observe, identify, content, reasoning):
     usage = None
     identity = {}
     done = False
+    runaway, stopped, unchecked = None, False, {'content': 0, 'reasoning_content': 0}
     while not done:
         raw = response.readline(limit - event_bytes + 1)
         if not raw:
@@ -122,6 +139,11 @@ def _read(response, limit, observe, identify, content, reasoning):
                             raise IncompleteStream('oversized_stream')
                         if value:
                             target.append(value)
+                            unchecked[key] += len(value)
+                            if unchecked[key] >= RUNAWAY_CHECK_EVERY:
+                                unchecked[key] = 0
+                                if _runaway(target):
+                                    runaway = {'channel': key, 'chars': sum(map(len, target))}
                 end = choice.get('finish_reason')
                 if end is not None:
                     if finish is not None:
@@ -129,6 +151,12 @@ def _read(response, limit, observe, identify, content, reasoning):
                     if not isinstance(end, str) or end not in FINISHES:
                         raise IncompleteStream('invalid_finish', end if isinstance(end, str) else None)
                     finish = end
+            if runaway and finish is None:
+                # A complete, conclusive answer that there is no usable result: the reply is
+                # recorded as cut off (finish 'length'), never as an unknown, and not resent.
+                # Leaving the response closes the connection, which ends generation.
+                finish, stopped = 'length', True
+                break
         elif line == '':
             event_bytes = 0  # Comments/heartbeats do not accumulate in memory.
     if finish is None:
@@ -138,6 +166,8 @@ def _read(response, limit, observe, identify, content, reasoning):
                           'reasoning_content': _joined(reasoning)}}]}
     if usage is not None:
         result['usage'] = usage
+    if stopped:
+        result['runaway_stopped'] = runaway  # counts only, never reply text
     from project_watch.studio.execution import escape_lone_surrogates
     # Text without surrogates encodes exactly as before; a half left unpaired is kept as its escape.
     encoded = escape_lone_surrogates(json.dumps(result, ensure_ascii=False)).encode('utf-8')

@@ -304,6 +304,9 @@ class LLM:
                 if finish == 'model_context_window_exceeded':
                     raise ModelError('本次内容超出模型上下文窗口，回复未完成；已有资料保留，未自动重发',
                                      code='model_output_truncated', status=200)
+            if cfg.protocol != "anthropic" and data.get("runaway_stopped"):
+                raise ModelError("模型回复陷入重复，已停止读取；本次没有结果，已有资料保留，未自动重发",
+                                 code="model_output_truncated", status=response.status)
             truncated = (data.get("stop_reason") == "max_tokens" if cfg.protocol == "anthropic"
                          else choices[0].get("finish_reason") == "length")
             if truncated:

@@ -1461,8 +1461,11 @@ class StudioStore:
             rounds = ','.join('?' * len(self.ROUND_KINDS))
             lane_filter, lane_args = {
                 None: ('', ()),
+                # An analysis resumes beside its own page summary, as the summary starts beside it;
+                # otherwise one time slice handed back waited out the whole summary (10 minutes live).
                 'round': (f" AND j.kind IN ({rounds}) AND NOT EXISTS (SELECT 1 FROM studio_jobs r WHERE "
-                          f"r.project_id=j.project_id AND r.status='running' AND r.kind NOT IN ({rounds}))",
+                          f"r.project_id=j.project_id AND r.status='running' AND r.kind NOT IN ({rounds}) "
+                          "AND NOT (j.kind='analyze' AND r.kind='page_summary' AND r.input_version='analyze:'||j.id))",
                           self.ROUND_KINDS + self.ROUND_KINDS),
                 'side': (f" AND j.kind NOT IN ({rounds}) AND NOT EXISTS (SELECT 1 FROM studio_jobs r WHERE "
                          f"r.project_id=j.project_id AND r.status='running' AND r.kind IN ({rounds}) "
