@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
 from contextlib import closing, contextmanager
@@ -19,6 +20,13 @@ from project_watch.studio import dispatch
 from project_watch.studio.http import Http, HttpError, Response
 from project_watch.studio.runtime_health import CALL_GRACE_SECONDS, progress
 from project_watch.studio.store import now
+
+_LONE_SURROGATE = re.compile(r'[\ud800-\udfff]')
+
+
+def escape_lone_surrogates(encoded: str) -> str:
+    """JSON text with each lone surrogate written as its \\uXXXX escape; it decodes to the same value."""
+    return _LONE_SURROGATE.sub(lambda match: f'\\u{ord(match.group()):04x}', encoded)
 
 # A guarded write renews the lease when less than this is left (the heartbeat keeps it above 70 s).
 LEASE_RENEW_BELOW = timedelta(seconds=60)
@@ -268,7 +276,9 @@ class JobExecution:
         All parts and manifest replace atomically under the job lease. This is
         durable storage, not permission to send unbounded model context.
         """
-        encoded = json.dumps(data, ensure_ascii=False)
+        # A lone surrogate (a model answer or source cut inside an emoji) has no UTF-8 form;
+        # escape just those so the value still round-trips exactly instead of failing the job.
+        encoded = escape_lone_surrogates(json.dumps(data, ensure_ascii=False))
         if not 1 <= len(stage) <= 60 or len(encoded) > 16_000_000:
             raise ValueError("chunked checkpoint exceeds bounds")
         prefix = "cpchunk:" + hashlib.sha256(stage.encode()).hexdigest()[:32] + ":"

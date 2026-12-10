@@ -5,6 +5,7 @@ events. DSH still has to assess these candidates before publishing judgments.
 """
 import hashlib
 import json
+import re
 import uuid
 from contextlib import closing, nullcontext
 from datetime import datetime
@@ -44,6 +45,24 @@ SCHEMA = (
         observed_at TEXT NOT NULL, PRIMARY KEY(job_id,unit_id,item_id,evidence_version_id))""",
     *OBSERVATION_INDEXES,
 )
+
+
+_SURROGATE = re.compile(r'[\ud800-\udfff]')
+
+
+def well_formed(value):
+    """Source text with each lone surrogate (an emoji cut in half upstream) replaced by U+FFFD.
+
+    Such text has no UTF-8 form and cannot be stored: one cut emoji used to reject every
+    record its query returned. The replacement marks the damaged character and drops nothing else.
+    """
+    if isinstance(value, str):
+        return _SURROGATE.sub(chr(0xFFFD), value)
+    if isinstance(value, dict):
+        return {well_formed(key): well_formed(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [well_formed(child) for child in value]
+    return value
 
 
 def _json(value):
@@ -129,7 +148,7 @@ class CollectionIngest:
                     if target['query'] != unit['query'] or target['adapter'] != unit['source'] or target['status'] != 'active':
                         raise ValueError('query scope changed')
                     items = [{**item, 'extra': {**item.get('extra', {}), 'query_context': context}} for item in items]
-            prepared = [(item, *_record(item)) for item in items]
+            prepared = [(item, *_record(item)) for item in map(well_formed, items)]
             unique = {}
             for entry in prepared:
                 _item, identity, text, _structured = entry
