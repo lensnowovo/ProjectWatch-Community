@@ -424,3 +424,73 @@ def test_summary_repair_keeps_the_source_that_verified_the_route(host, version):
                                          raw, sources, outcomes, checked, lambda: None, None)
     assert result['technology']['status'] == ('approved' if version == 5 else 'rejected')
     assert raw['technology']['refs'] == (['S1', 'S2'] if version == 5 else ['S1'])
+
+
+def test_support_reviews_of_all_sections_go_out_together_and_a_failure_is_sent_once(host):
+    """Live profile: reviews went out one batch at a time (~10 minutes per analysis)."""
+    import threading
+    import time
+
+    research, _, sources = host
+    enable(research.execution)
+    research.execution.parallel_width = 3
+    lock, active, peak, calls = threading.Lock(), [0], [0], []
+
+    def checked(system, payload):
+        fields = tuple(payload['fields'])
+        with lock:
+            calls.append(fields)
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        try:
+            time.sleep(0.2)  # long enough for the other sections' requests to overlap
+            if any(field.startswith('operations.') for field in fields):
+                raise ModelError('synthetic unusable reply', code='model_output_incomplete')
+            return reviewer(system, payload)
+        finally:
+            with lock:
+                active[0] -= 1
+    checked.prepare = lambda payload: {'issues': [], 'receipts': []}
+    raw = {name: part() for name in ('operations', 'chain', 'industry')}
+    result = section_analysis.evaluate(research.execution, deepcopy(raw), sources, checked, lambda: None)
+    assert peak[0] >= 2  # the sections' reviews overlapped
+    assert result['operations']['status'] == 'blocked'
+    assert result['chain']['status'] == result['industry']['status'] == 'approved'
+    failing = [fields for fields in calls if any(f.startswith('operations.') for f in fields)]
+    assert len(failing) == len(set(failing))  # the failed review was not sent a second time
+
+
+def test_a_pause_while_reviews_go_out_together_stops_the_job(host):
+    research, _, sources = host
+    enable(research.execution)
+    research.execution.parallel_width = 3
+
+    def checked(system, payload):
+        raise ModelError('paused', code='project_paused')
+    checked.prepare = lambda payload: {'issues': [], 'receipts': []}
+    with pytest.raises(ModelError, match='paused'):
+        section_analysis.evaluate(research.execution, {'operations': part(), 'chain': part()}, sources, checked,
+                                  lambda: None)
+
+
+def test_a_sections_later_reviews_are_not_sent_after_its_first_one_fails(host):
+    from project_watch.studio import judgment_review
+    research, _, sources = host
+    enable(research.execution)
+    research.execution.parallel_width = 1  # in order, so the skipped requests are certain
+    many = {**part(), 'for': [dict(text=f'合成材料记录招募状态 {i}。', refs=['S1'])
+                              for i in range(judgment_review.MAX_FIELDS * 2)]}
+    batches = section_analysis._section_input('operations', deepcopy(many), sources, {'version': 3})[2]
+    assert len(batches) >= 3
+    calls = []
+
+    def checked(system, payload):
+        calls.append(tuple(payload['fields']))
+        if any(field.startswith('operations.') for field in payload['fields']):
+            raise ModelError('synthetic refusal', code='model_content_rejected')
+        return reviewer(system, payload)
+    checked.prepare = lambda payload: {'issues': [], 'receipts': []}
+    result = section_analysis.evaluate(research.execution, {'operations': many, 'chain': part()}, sources,
+                                       checked, lambda: None)
+    assert result['operations']['status'] == 'blocked' and result['chain']['status'] == 'approved'
+    assert sum(any(f.startswith('operations.') for f in fields) for fields in calls) == 1

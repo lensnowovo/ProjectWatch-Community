@@ -229,6 +229,32 @@ def test_the_analysiss_own_summary_still_runs_between_its_slices(tmp_path):
     assert store.claim('side')['id'] == summary['id']
 
 
+def test_a_yielded_analysis_resumes_beside_its_own_running_summary(tmp_path):
+    """Live profile: an analysis that handed back one time slice waited out its whole page summary (10 minutes)."""
+    store, (pid,) = setup(tmp_path)
+    analysis = store.enqueue(pid, 'analyze', input_version='collect:a')
+    _yield(store, store.claim('round'))
+    store.enqueue(pid, 'page_summary', input_version='analyze:' + analysis['id'])
+    summary = store.claim('side')
+    assert summary['kind'] == 'page_summary'
+    assert store.claim('round')['id'] == analysis['id']  # not held until the summary finishes
+
+
+def test_a_round_still_waits_for_any_other_side_job_of_its_project(tmp_path):
+    store, (pid,) = setup(tmp_path)
+    analysis = store.enqueue(pid, 'analyze', input_version='collect:a')
+    _yield(store, store.claim('round'))
+    store.enqueue(pid, 'page_summary', input_version='analyze:' + analysis['id'])
+    summary = store.claim('side')
+    store.finish(summary['id'], lease_token=summary['lease_token'])
+    later = store.enqueue(pid, 'page_summary', input_version='analyze:another')
+    with store._connect() as db:  # a summary of another analysis already running for this project
+        db.execute("UPDATE studio_jobs SET status='running',lease_token='t',lease_until='9999' WHERE id=?", (later['id'],))
+    assert store.claim('round') is None
+    store.enqueue(pid, 'report', input_version='analyze:' + analysis['id'])
+    assert store.claim('round') is None  # only the analysis itself resumes beside its own summary
+
+
 def test_a_parked_job_holds_its_project_through_a_backoff_but_not_a_pause(tmp_path):
     store, (pid,) = setup(tmp_path)
     analysis = store.enqueue(pid, 'analyze')

@@ -213,21 +213,37 @@ def _refs(value, sources):
     return found
 
 
-def _checked(execution, reviewer, guard, batch, refs, sources, *, split=True, supporting=None, position_proofs=None):
+def _review_key(batch):
+    return 'section-review:' + digest([review.VERSION, batch])[:40]
+
+
+def _send_review(execution, reviewer, guard, batch, position, *, guarded=False, failed=None):
+    """The saved answer to one review batch, sending it once if there is none yet."""
+    if not guarded:
+        guard()
+    key = _review_key(batch)
+    if failed and key in failed:
+        raise failed[key]  # it already failed while prefetched: the same outcome, not a second request
+    saved = execution.read_checkpoint(key)
+    if saved is None:
+        system = review.CONSISTENCY_SYSTEM if batch['phase'] == 'consistency' else review.SYSTEM
+        if position and batch['phase'] == 'fields':
+            system += POSITION_SUPPORT
+            if batch.get('position_review_schema') == 2:
+                system += POSITION_SCHEMA
+        saved = _review(reviewer, system, batch)
+        execution.checkpoint_chunked(key, saved)
+    return key, saved
+
+
+def _checked(execution, reviewer, guard, batch, refs, sources, *, split=True, supporting=None, position_proofs=None,
+             failed=None):
     """Issues and receipts for one review batch. A malformed reply is reviewed once more in
     two halves (new, smaller requests); a half still malformed marks its own fields."""
     guard()
     structured_position = batch.get('position_review_schema') == 2
-    key = 'section-review:' + digest([review.VERSION, batch])[:40]
-    saved = execution.read_checkpoint(key)
-    if saved is None:
-        system = review.CONSISTENCY_SYSTEM if batch['phase'] == 'consistency' else review.SYSTEM
-        if position_proofs is not None and batch['phase'] == 'fields':
-            system += POSITION_SUPPORT
-            if structured_position:
-                system += POSITION_SCHEMA
-        saved = _review(reviewer, system, batch)
-        execution.checkpoint_chunked(key, saved)
+    key, saved = _send_review(execution, reviewer, guard, batch, position_proofs is not None, guarded=True,
+                              failed=failed)
     try:
         if saved.get('response') is None:
             raise ValueError(saved.get('error') or 'review_unavailable')
@@ -304,6 +320,90 @@ def _sanitize(part, sources):
     return cleaned, lost
 
 
+def _section_input(name, part, sources, protocol):
+    """One section's sanitized draft, cited codes, support-review batches and position proofs."""
+    frozen_version = protocol.get('version', 1)
+    part, _uncited = _sanitize(part, sources)
+    position_proofs = {} if name == 'position' and frozen_version >= 6 else None
+    if position_proofs is not None:
+        part.update(summary='', verdict='unclear', confidence='low')
+    if name == 'position' and frozen_version >= 7 and 'competition_window' in part:
+        window = part.pop('competition_window')
+        # Only the qualitative basis can be published. An unsupported or
+        # malformed optional estimate must not block the cited points.
+        if isinstance(window, dict) and isinstance(basis := window.get('basis'), str) and basis.strip():
+            part['competition_window'] = {'basis': basis}
+    refs = _refs(part, sources)
+    if not refs:
+        raise ValueError('section has no evidence')
+    payload = review.review_input({name: part}, {'numbered': sources})
+    payload['fields'] = {path: text for path, text in payload['fields'].items() if _reviewed(path)}
+    if position_proofs is not None:
+        payload['position_company'] = protocol.get('position_company', {})
+        if frozen_version >= 8:
+            payload['position_review_schema'] = 2
+        payload['bound_evidence'] = {
+            path: part[group][index]['refs']
+            for path in payload['fields'] if (item := _item(path))
+            for group, index in (item,) if group in ('for', 'against') and path.endswith('.text')
+        }
+    return part, refs, review.review_batches(payload), position_proofs
+
+
+def _prefetch_reviews(execution, raw, sources, retained, reviewer, guard, protocol):
+    """Send every section's first support-review requests together, the job's width at a time.
+
+    The reviews are independent: each has its own content-keyed checkpoint and journal
+    row, so the order they go out in changes no request and an unknown one is still held.
+    The section-by-section pass that follows reads these saved answers; it sends only
+    what a malformed answer needs (the two halves) and what failed here. A failure here
+    is left for that pass to meet again from the journal, so one section's problem keeps
+    blocking only that section. Stops, pauses and lost leases still end the job.
+    """
+    from project_watch.studio import parallel_steps
+
+    failed, queues, seen = {}, [], set()
+    for name in SECTIONS:
+        part = raw.get(name)
+        if not isinstance(part, dict) or not part:
+            continue
+        if execution.read_checkpoint('section-unit-v3:' + digest([name, part, sources, retained])[:40]) is not None:
+            continue
+        try:
+            _, _, batches, position_proofs = _section_input(name, deepcopy(part), sources, protocol)
+        except (ValueError, TypeError, KeyError):
+            continue
+        queue = []
+        for batch in batches:
+            key = _review_key(batch)
+            if key not in seen and execution.read_checkpoint(key) is None:
+                seen.add(key)
+                queue.append((name, batch, position_proofs is not None))
+        if queue:
+            queues.append(queue)
+    # Round-robin, so every section's first request goes out early.
+    pending = [item for row in range(max(map(len, queues), default=0)) for queue in queues for item in queue[row:row + 1]]
+    if len(pending) < 2:
+        return failed
+    blocked = set()
+
+    def task(name, batch, position):
+        def send():
+            if name in blocked:
+                return  # the section pass stops at its failed batch: its later batches are not paid for
+            try:
+                _send_review(execution, reviewer, guard, batch, position)
+            except ModelError as exc:
+                if exc.code not in ISOLATABLE | UNKNOWN_ERRORS:
+                    raise  # a pause, backoff or account error stops new requests, as before
+                blocked.add(name)
+                failed[_review_key(batch)] = exc  # the section pass blocks on it; never resent
+        return send
+    parallel_steps.run(execution, [task(*item) for item in pending],
+                       limit=parallel_steps.width(execution, parallel_steps.WAVE_DEFAULT))
+    return failed
+
+
 def evaluate(execution, raw, sources, reviewer, guard, retained=None):
     """Review fixed fields and cross-section dependencies; unsupported items are dropped.
 
@@ -339,6 +439,7 @@ def evaluate(execution, raw, sources, reviewer, guard, retained=None):
         payload = review.review_input(combined, {'numbered': evidence})
         payload['fields'] = {path: text for path, text in payload['fields'].items() if _reviewed(path)}
         counter = reviewer.prepare(payload)
+    failed = _prefetch_reviews(execution, raw, sources, retained, reviewer, guard, protocol) if isolated else {}
     for name in SECTIONS:
         part = raw.get(name)
         if not isinstance(part, dict) or not part:
@@ -352,31 +453,7 @@ def evaluate(execution, raw, sources, reviewer, guard, retained=None):
                 valid[name] = raw[name] = unit['raw']
             continue
         try:
-            part, _uncited = _sanitize(part, sources)
-            position_proofs = {} if name == 'position' and frozen_version >= 6 else None
-            if position_proofs is not None:
-                part.update(summary='', verdict='unclear', confidence='low')
-            if name == 'position' and frozen_version >= 7 and 'competition_window' in part:
-                window = part.pop('competition_window')
-                # Only the qualitative basis can be published. An unsupported or
-                # malformed optional estimate must not block the cited points.
-                if isinstance(window, dict) and isinstance(basis := window.get('basis'), str) and basis.strip():
-                    part['competition_window'] = {'basis': basis}
-            refs = _refs(part, sources)
-            if not refs:
-                raise ValueError('section has no evidence')
-            payload = review.review_input({name: part}, {'numbered': sources})
-            payload['fields'] = {path: text for path, text in payload['fields'].items() if _reviewed(path)}
-            if position_proofs is not None:
-                payload['position_company'] = protocol.get('position_company', {})
-                if frozen_version >= 8:
-                    payload['position_review_schema'] = 2
-                payload['bound_evidence'] = {
-                    path: part[group][index]['refs']
-                    for path in payload['fields'] if (item := _item(path))
-                    for group, index in (item,) if group in ('for', 'against') and path.endswith('.text')
-                }
-            batches = review.review_batches(payload)
+            part, refs, batches, position_proofs = _section_input(name, part, sources, protocol)
         except (ValueError, TypeError, KeyError):
             outcomes[name] = dict(status='rejected', issues=['invalid_section_or_reference'])
             continue
@@ -388,7 +465,7 @@ def evaluate(execution, raw, sources, reviewer, guard, retained=None):
         try:
             for batch in batches:
                 found, keys = _checked(execution, reviewer, guard, batch, refs, sources, supporting=supporting,
-                                       position_proofs=position_proofs)
+                                       position_proofs=position_proofs, failed=failed)
                 issues.extend(found)
                 receipts.extend(keys)
         except ModelError as exc:
