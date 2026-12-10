@@ -189,7 +189,7 @@ def renumber(raw, numbered, sources, omitted=()):
             kept = []
             for child in value:
                 cited = isinstance(child, dict) and isinstance(child.get('refs'), list)
-                if cited and child.get('text') in omitted:
+                if cited and isinstance(child.get('text'), str) and child['text'] in omitted:
                     continue
                 new = rewrite(child)
                 if cited and not new['refs']:

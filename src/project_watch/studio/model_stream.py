@@ -35,6 +35,14 @@ def _tail_unique_pct(parts, window=4000, size=20):
     return round(100 * len(set(pieces)) / len(pieces)) if pieces else None
 
 
+def _joined(parts):
+    """The streamed text; emoji halves sent in separate events are paired back into one character."""
+    text = ''.join(parts)
+    if any('\ud800' <= ch <= '\udfff' for ch in text):
+        text = text.encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'surrogatepass')
+    return text
+
+
 def read_completion(response, limit, observe, identify=None):
     """Normalize SSE to the existing journal response, preserving usage.
 
@@ -108,7 +116,8 @@ def _read(response, limit, observe, identify, content, reasoning):
                     if value is not None:
                         if not isinstance(value, str) or (finish is not None and value):
                             raise IncompleteStream('invalid_delta')
-                        decoded_bytes += len(value.encode('utf-8'))
+                        # A provider may escape an emoji as two halves in separate events.
+                        decoded_bytes += len(value.encode('utf-8', 'surrogatepass'))
                         if decoded_bytes > limit:
                             raise IncompleteStream('oversized_stream')
                         if value:
@@ -125,11 +134,13 @@ def _read(response, limit, observe, identify, content, reasoning):
     if finish is None:
         raise IncompleteStream('missing_finish')
     result = {**identity, 'choices': [{'index': 0, 'finish_reason': finish,
-              'message': {'role': 'assistant', 'content': ''.join(content),
-                          'reasoning_content': ''.join(reasoning)}}]}
+              'message': {'role': 'assistant', 'content': _joined(content),
+                          'reasoning_content': _joined(reasoning)}}]}
     if usage is not None:
         result['usage'] = usage
-    encoded = json.dumps(result, ensure_ascii=False).encode('utf-8')
+    from project_watch.studio.execution import escape_lone_surrogates
+    # Text without surrogates encodes exactly as before; a half left unpaired is kept as its escape.
+    encoded = escape_lone_surrogates(json.dumps(result, ensure_ascii=False)).encode('utf-8')
     if len(encoded) > limit:
         raise IncompleteStream('oversized_stream')
     return encoded
