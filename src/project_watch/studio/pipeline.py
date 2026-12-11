@@ -1467,19 +1467,14 @@ class Pipeline:
         from project_watch.studio import parallel_steps
         if len(chunks) == 1:
             outcomes = [screen(chunks[0])()]
-        elif parallel_steps.unresolved(execution):
-            # On resume the first may be the held one: nothing else is sent if it gets no answer.
-            first = screen(chunks[0])()
-            rest = ([] if isinstance(first, BaseException) else
-                    parallel_steps.run(execution, [screen(chunk) for chunk in chunks[1:]],
-                                       limit=len(chunks) - 1, cautious=False))
-            outcomes = [first, *rest, *[None] * (len(chunks) - 1 - len(rest))]
         else:
-            outcomes = parallel_steps.run(execution, [screen(chunk) for chunk in chunks], limit=len(chunks))
+            # No first-batch-alone step: a held batch is refused before it is sent (nothing paid)
+            # and every other answer is saved, so waiting on it only serialised screening after
+            # one network drop (live, 2026-12-11: 1.6 requests in flight instead of 3).
+            outcomes = parallel_steps.run(execution, [screen(chunk) for chunk in chunks], limit=len(chunks),
+                                          cautious=False)
         stop, unanswered = None, 0
         for chunk, outcome in zip(chunks, outcomes, strict=True):
-            if outcome is None:
-                continue  # not sent: stays in the frozen wave
             if isinstance(outcome, BaseException) and not isinstance(outcome, ModelError):
                 stop = stop or outcome
                 continue
@@ -1496,8 +1491,8 @@ class Pipeline:
                 stop = stop or exc
         if stop is not None:
             raise stop
-        if pending_key and all(outcome is not None for outcome in outcomes):
-            execution.checkpoint(pending_key, {'chunks': []})  # otherwise the next pass resumes the unsent ones
+        if pending_key:
+            execution.checkpoint(pending_key, {'chunks': []})
 
     def _save_screening(self, project_id, llm, execution, names, watch_ids, internal_evidence, batch, answered,
                         on_reviewed):

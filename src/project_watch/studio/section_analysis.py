@@ -399,8 +399,11 @@ def _prefetch_reviews(execution, raw, sources, retained, reviewer, guard, protoc
                 blocked.add(name)
                 failed[_review_key(batch)] = exc  # the section pass blocks on it; never resent
         return send
+    # No first-request-alone step: a held request is refused before it is sent (nothing paid),
+    # and every other answer is checkpointed and read by the section pass. Waiting on the first
+    # only serialised the reviews of any job that had met one network drop (live, 2026-12-10).
     parallel_steps.run(execution, [task(*item) for item in pending],
-                       limit=parallel_steps.width(execution, parallel_steps.WAVE_DEFAULT))
+                       limit=parallel_steps.width(execution, parallel_steps.WAVE_DEFAULT), cautious=False)
     return failed
 
 

@@ -494,3 +494,59 @@ def test_a_sections_later_reviews_are_not_sent_after_its_first_one_fails(host):
                                        checked, lambda: None)
     assert result['operations']['status'] == 'blocked' and result['chain']['status'] == 'approved'
     assert sum(any(f.startswith('operations.') for f in fields) for fields in calls) == 1
+
+
+def test_section_reviews_still_go_out_together_after_a_held_request(host, monkeypatch):
+    """Live 2026-12-10: one held request made every later review group send its first request alone."""
+    import threading
+    import time
+
+    from project_watch.studio import parallel_steps
+    research, _, sources = host
+    enable(research.execution)
+    research.execution.parallel_width = 3
+    monkeypatch.setattr(parallel_steps, 'unresolved', lambda _execution: True)
+    lock, active, peak = threading.Lock(), [0], [0]
+
+    def checked(system, payload):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        try:
+            time.sleep(0.2)
+            return reviewer(system, payload)
+        finally:
+            with lock:
+                active[0] -= 1
+    checked.prepare = lambda payload: {'issues': [], 'receipts': []}
+    raw = {name: part() for name in ('operations', 'chain')}
+    result = section_analysis.evaluate(research.execution, deepcopy(raw), sources, checked, lambda: None)
+    assert peak[0] == 2 and all(result[name]['status'] == 'approved' for name in raw)
+
+
+def test_a_held_review_costs_at_most_the_requests_already_in_flight_for_its_section(host, monkeypatch):
+    import threading
+    import time
+
+    from project_watch.studio import judgment_review, parallel_steps
+    research, _, sources = host
+    enable(research.execution)
+    research.execution.parallel_width = 3
+    monkeypatch.setattr(parallel_steps, 'unresolved', lambda _execution: True)
+    many = {**part(), 'for': [dict(text=f'合成材料记录招募状态 {i}。', refs=['S1'])
+                              for i in range(judgment_review.MAX_FIELDS * 4)]}
+    lock, sent, first = threading.Lock(), [], []
+
+    def checked(system, payload):
+        with lock:
+            sent.append(tuple(payload['fields']))
+            held = not first
+            first.append(1)
+        if held:  # refused before sending, as dispatch does for a held request: nothing paid
+            raise ModelError('held', code='unknown_not_resent')
+        time.sleep(0.2)
+        return reviewer(system, payload)
+    checked.prepare = lambda payload: {'issues': [], 'receipts': []}
+    result = section_analysis.evaluate(research.execution, {'operations': many}, sources, checked, lambda: None)
+    assert result['operations']['status'] == 'blocked'
+    assert len(sent) <= 3  # the held one plus at most width-1 already in flight; none after the refusal
