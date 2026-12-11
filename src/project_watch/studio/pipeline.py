@@ -35,7 +35,7 @@ from project_watch.studio.llm import LLM, UNUSABLE_REPLY, ModelError
 from project_watch.studio.normalize import normalize_metric
 from project_watch.studio.settings import SettingsStore, StudioSettings
 from project_watch.studio.sources import Collectors
-from project_watch.studio.store import StudioStore
+from project_watch.studio.store import StudioStore, digest
 
 _log = logging.getLogger(__name__)
 
@@ -391,6 +391,9 @@ def guard_filing(item: dict, result: dict, names: list[str]) -> dict:
 TRIAGE_BATCH = 20
 # A screening batch ending in one of these stays visible unassessed; the round's other batches go on.
 TRIAGE_ISOLATED = frozenset({'model_content_rejected', 'request_outcome_unknown', 'unknown_not_resent', 'model_timeout'})
+# New jobs screen up to the job's width of batches at once (frozen per job, see _triage_wave).
+# Live profile 2026-12-10: 51 screening batches went out strictly one after another (30 minutes).
+TRIAGE_WAVE = 'triage-wave-v1'
 LANDSCAPE_MIN_HOURS = 6  # competition/industry views refresh after new related events, at most this often
 TRIAGE_MAX_TOKENS = 8000
 
@@ -1299,6 +1302,32 @@ class Pipeline:
             execution.checkpoint('triage-impact-protocol', protocol)
         return protocol
 
+    def _triage_wave(self, execution) -> int:
+        """How many screening batches a job sends together, frozen before its first request.
+
+        A job that already sent requests, or whose collection batch already has another
+        analysis, keeps one batch at a time: batches drawn from the queue together are
+        composed differently, and a different request must not sidestep an earlier one.
+        """
+        if execution is None:
+            return 1
+        saved = execution.read_checkpoint(TRIAGE_WAVE)
+        if saved is None:
+            from project_watch.studio.dispatch import batch_of
+            from project_watch.studio.parallel_steps import WAVE_DEFAULT, width
+            size = width(execution, WAVE_DEFAULT)
+            batch = batch_of(execution.job)
+            with closing(self.store._connect()) as db:
+                if db.execute('SELECT 1 FROM studio_job_calls WHERE job_id=? LIMIT 1', (execution.job['id'],)).fetchone() \
+                        or (batch and db.execute(
+                        "SELECT 1 FROM studio_jobs WHERE project_id=? AND kind='analyze' AND id<>? "
+                        "AND input_version IN (?,?) LIMIT 1",
+                        (execution.job['project_id'], execution.job['id'], 'collect:' + batch, 'redo:' + batch)).fetchone()):
+                    size = 1
+            saved = {'width': size}
+            execution.checkpoint(TRIAGE_WAVE, saved)
+        return max(1, int(saved.get('width') or 1)) if isinstance(saved, dict) else 1
+
     def name_competitors(self, llm: LLM, project: dict, names: list[str]) -> dict[str, dict]:
         """Other names each planned competitor goes by in headlines, keyed by the planned name."""
         ids = {f"C{i}": n for i, n in enumerate(names, 1)}  # an echoed number, not a retyped name
@@ -1341,8 +1370,34 @@ class Pipeline:
         names = company_names(project)
         round_no = 0
         deferred: set[str] = set()  # reposts that already waited one batch for their first copy
+        wave = self._triage_wave(execution) if llm.ready else 1
+        # A wave's batches are frozen before they are sent. A wave cut short (a stop, a time slice, a
+        # hold) resumes with exactly those batches, so an answered or held request is met again as
+        # itself, never resent inside a differently composed batch.
+        pending_key = TRIAGE_WAVE + ':pending:' + digest([batch_size, note])[:16]
         while True:
-            batch = self.store.untriaged(project_id, limit=batch_size, item_ids=item_ids)
+            pending = (execution.read_checkpoint(pending_key) or {}).get('chunks') if wave > 1 else None
+            if pending:
+                chunks = []
+                for ids in pending:
+                    rows = self.store.untriaged(project_id, limit=len(ids), item_ids=set(ids))
+                    if len(rows) == len(ids):
+                        # The frozen order, not today's queue order: the request text must match.
+                        position = {item_id: n for n, item_id in enumerate(ids)}
+                        chunks.append(sorted(rows, key=lambda row: position[row['id']]))
+                    elif rows:  # some were settled another way; the rest are drawn as usual
+                        continue
+                if not chunks:
+                    execution.checkpoint(pending_key, {'chunks': []})
+                    continue
+                round_no += 1
+                self._screen_wave(project_id, llm, execution, context, names, watch_ids, internal_evidence,
+                                  chunks, on_reviewed, stage, round_no, pending_key)
+                round_no += len(chunks) - 1
+                continue
+            # A wave of one is the original batch exactly; a wider wave draws several batches
+            # from the queue at once and screens them together.
+            batch = self.store.untriaged(project_id, limit=batch_size * wave, item_ids=item_ids)
             if not batch:
                 return
             self.prepare_paper_abstracts(project_id, batch)
@@ -1378,76 +1433,138 @@ class Pipeline:
                                         for item, verdict in reused])
             if not batch:
                 continue
-            stage(f"AI 筛选信息（第 {round_no} 批）")
             if not llm.ready:
+                stage(f"AI 筛选信息（第 {round_no} 批）")
                 self.store.save_triage([{"id": b["id"], "relevant": True, "importance": "routine",
                                          "summary": b["snippet"][:200], "impact": "",
                                          "triage_binding": {"version": 1, "status": "no_model"}} for b in batch])
                 continue
-            by_id = {b["id"]: b for b in batch}
-            results = []
-            try:
-                answered = self._triage_results(llm, context, batch, internal_evidence=internal_evidence)
-            except ModelError as exc:
-                # Never resent or split: the batch stays visible, marked unassessed, and the other
-                # batches are still screened. A reply cut off mid-stream (outcome unknown) or timed
-                # out used to end screening for the round, and its remaining items were never
-                # screened afterwards. Other errors (account, backoff, budget, pause) still stop.
-                if exc.code not in TRIAGE_ISOLATED:
-                    raise
-                # Isolated drops are logged and screening goes on; two unanswered requests in a
-                # row mean the provider is not answering, and the round holds instead of sending
-                # one batch after another that may each be billed.
-                if (exc.code != 'model_content_rejected' and execution is not None
-                        and execution.consecutive_unresolved() > 1):
-                    raise
-                refused = exc.code == 'model_content_rejected'
-                self.store.save_triage([{"id": b["id"], "relevant": True, "importance": "routine",
-                                         "summary": b["title"][:200],
-                                         "impact": ("模型服务拒绝分析这批资料，未经 AI 筛选；原样保留供你查看" if refused
-                                                    else "模型回复中断，未经 AI 筛选；原样保留供你查看，未自动重发"),
-                                         "triage_binding": {"version": 1, "status": "model_rejected" if refused else "model_cut_off",
-                                                            **({} if refused else {"code": exc.code})}}
-                                        for b in batch])
-                continue
-            for r in answered:
-                if isinstance(r, dict) and r.get("id") in by_id:
-                    # Research records keep their kind; relevance is the model's call, the page is not.
-                    kind = by_id[r["id"]]["category"]
-                    category = kind if kind in ("paper", "patent") else r.get("category")
-                    results.append({**r, "category": category if category in (
-                        "company", "competitor", "industry", "policy", "paper", "trial", "patent")
-                        else None})
-            seen = {r["id"] for r in results}
-            # Items the model skipped stay visible as routine rather than vanishing.
-            results += [{"id": i, "relevant": True, "importance": "routine",
-                         "summary": by_id[i]["title"][:200], "impact": "", "category": None}
-                        for i in by_id if i not in seen]
-            hits = []
-            for r in results:
-                tags = [str(w).strip().upper() for w in (r.get("watch") or []) if isinstance(w, str)]
-                matched = [watch_ids[t] for t in tags if t in watch_ids]
-                if matched and r.get("relevant", True):
-                    hits += [(w, r["id"]) for w in matched]
-                    if r.get("importance") not in ("major", "notable"):
-                        r["importance"] = "notable"
-            results = [guard_filing(by_id[r["id"]], r, names) for r in results]
-            relevant_ids = {r["id"] for r in results if r.get("relevant", True)}
-            hits = [(watch_id, item_id) for watch_id, item_id in hits if item_id in relevant_ids]
-            if internal_evidence:
-                # Recheck the cited version and provider permission after the
-                # model returns. A withdrawn internal premise cannot be saved.
-                from project_watch.studio.triage_impact import bound_impact
+            chunks = [batch[i:i + batch_size] for i in range(0, len(batch), batch_size)]
+            if len(chunks) > 1:
+                execution.checkpoint(pending_key, {'chunks': [[row['id'] for row in chunk] for chunk in chunks]})
+            self._screen_wave(project_id, llm, execution, context, names, watch_ids, internal_evidence,
+                              chunks, on_reviewed, stage, round_no, pending_key if len(chunks) > 1 else None)
+            round_no += len(chunks) - 1
 
-                current = list(self._impact_evidence(project_id, llm).values())
-                allowed = {key: value for key, value in internal_evidence.items() if value in current}
-                results = [bound_impact(r, by_id[r['id']]['title'] + '\n' + self._triage_excerpt(by_id[r['id']]), allowed)
-                           for r in results]
-            self.store.save_triage(results)
-            if on_reviewed is not None:
-                on_reviewed({row['id'] for row in results})
-            if hits:
-                self.monitor.add_hits(hits)
+    def _screen_wave(self, project_id, llm, execution, context, names, watch_ids, internal_evidence, chunks,
+                     on_reviewed, stage, first_no, pending_key):
+        """Screen one wave of batches together; save every received answer before anything stops the round.
+
+        A single batch is sent on the job thread exactly as before. In a wider wave, a second
+        unanswered batch means the provider is not answering: it is left for the frozen wave
+        (held, never resent) and the round stops, as two unanswered batches in a row did.
+        """
+        last_no = first_no + len(chunks) - 1
+        stage(f"AI 筛选信息（第 {first_no} 批）" if len(chunks) == 1 else f"AI 筛选信息（第 {first_no}–{last_no} 批）")
+
+        def screen(chunk):
+            def send():
+                try:
+                    return self._triage_results(llm, context, chunk, internal_evidence=internal_evidence)
+                except BaseException as exc:  # a stop or time slice in one batch: the others' answers are kept
+                    return exc
+            return send
+        from project_watch.studio import parallel_steps
+        if len(chunks) == 1:
+            outcomes = [screen(chunks[0])()]
+        elif parallel_steps.unresolved(execution):
+            # On resume the first may be the held one: nothing else is sent if it gets no answer.
+            first = screen(chunks[0])()
+            rest = ([] if isinstance(first, BaseException) else
+                    parallel_steps.run(execution, [screen(chunk) for chunk in chunks[1:]],
+                                       limit=len(chunks) - 1, cautious=False))
+            outcomes = [first, *rest, *[None] * (len(chunks) - 1 - len(rest))]
+        else:
+            outcomes = parallel_steps.run(execution, [screen(chunk) for chunk in chunks], limit=len(chunks))
+        stop, unanswered = None, 0
+        for chunk, outcome in zip(chunks, outcomes, strict=True):
+            if outcome is None:
+                continue  # not sent: stays in the frozen wave
+            if isinstance(outcome, BaseException) and not isinstance(outcome, ModelError):
+                stop = stop or outcome
+                continue
+            if (isinstance(outcome, ModelError) and outcome.code in TRIAGE_ISOLATED
+                    and outcome.code != 'model_content_rejected'):
+                unanswered += 1
+                if unanswered > 1:
+                    stop = stop or outcome  # stays in the frozen wave: held on resume, not resent
+                    continue
+            try:
+                self._save_screening(project_id, llm, execution, names, watch_ids, internal_evidence,
+                                     chunk, outcome, on_reviewed)
+            except BaseException as exc:  # the other batches' answers are still saved first
+                stop = stop or exc
+        if stop is not None:
+            raise stop
+        if pending_key and all(outcome is not None for outcome in outcomes):
+            execution.checkpoint(pending_key, {'chunks': []})  # otherwise the next pass resumes the unsent ones
+
+    def _save_screening(self, project_id, llm, execution, names, watch_ids, internal_evidence, batch, answered,
+                        on_reviewed):
+        """Save one screened batch: its verdicts, or, for an isolated failure, the batch unassessed."""
+        by_id = {b["id"]: b for b in batch}
+        results = []
+        if isinstance(answered, ModelError):
+            exc = answered
+            # Never resent or split: the batch stays visible, marked unassessed, and the other
+            # batches are still screened. A reply cut off mid-stream (outcome unknown) or timed
+            # out used to end screening for the round, and its remaining items were never
+            # screened afterwards. Other errors (account, backoff, budget, pause) still stop.
+            if exc.code not in TRIAGE_ISOLATED:
+                raise exc
+            # Isolated drops are logged and screening goes on; two unanswered requests in a
+            # row mean the provider is not answering, and the round holds instead of sending
+            # one batch after another that may each be billed.
+            if (exc.code != 'model_content_rejected' and execution is not None
+                    and execution.consecutive_unresolved() > 1):
+                raise exc
+            refused = exc.code == 'model_content_rejected'
+            self.store.save_triage([{"id": b["id"], "relevant": True, "importance": "routine",
+                                     "summary": b["title"][:200],
+                                     "impact": ("模型服务拒绝分析这批资料，未经 AI 筛选；原样保留供你查看" if refused
+                                                else "模型回复中断，未经 AI 筛选；原样保留供你查看，未自动重发"),
+                                     "triage_binding": {"version": 1, "status": "model_rejected" if refused else "model_cut_off",
+                                                        **({} if refused else {"code": exc.code})}}
+                                    for b in batch])
+            return
+        for r in answered:
+            if isinstance(r, dict) and r.get("id") in by_id:
+                # Research records keep their kind; relevance is the model's call, the page is not.
+                kind = by_id[r["id"]]["category"]
+                category = kind if kind in ("paper", "patent") else r.get("category")
+                results.append({**r, "category": category if category in (
+                    "company", "competitor", "industry", "policy", "paper", "trial", "patent")
+                    else None})
+        seen = {r["id"] for r in results}
+        # Items the model skipped stay visible as routine rather than vanishing.
+        results += [{"id": i, "relevant": True, "importance": "routine",
+                     "summary": by_id[i]["title"][:200], "impact": "", "category": None}
+                    for i in by_id if i not in seen]
+        hits = []
+        for r in results:
+            tags = [str(w).strip().upper() for w in (r.get("watch") or []) if isinstance(w, str)]
+            matched = [watch_ids[t] for t in tags if t in watch_ids]
+            if matched and r.get("relevant", True):
+                hits += [(w, r["id"]) for w in matched]
+                if r.get("importance") not in ("major", "notable"):
+                    r["importance"] = "notable"
+        results = [guard_filing(by_id[r["id"]], r, names) for r in results]
+        relevant_ids = {r["id"] for r in results if r.get("relevant", True)}
+        hits = [(watch_id, item_id) for watch_id, item_id in hits if item_id in relevant_ids]
+        if internal_evidence:
+            # Recheck the cited version and provider permission after the
+            # model returns. A withdrawn internal premise cannot be saved.
+            from project_watch.studio.triage_impact import bound_impact
+
+            current = list(self._impact_evidence(project_id, llm).values())
+            allowed = {key: value for key, value in internal_evidence.items() if value in current}
+            results = [bound_impact(r, by_id[r['id']]['title'] + '\n' + self._triage_excerpt(by_id[r['id']]), allowed)
+                       for r in results]
+        self.store.save_triage(results)
+        if on_reviewed is not None:
+            on_reviewed({row['id'] for row in results})
+        if hits:
+            self.monitor.add_hits(hits)
 
     def prepare_paper_abstracts(self, project_id: str, batch: list[dict] | None = None) -> int:
         """Snapshot bounded returned abstracts with summary scope, not article scope.
