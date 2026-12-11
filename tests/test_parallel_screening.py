@@ -159,20 +159,17 @@ def test_two_unanswered_batches_in_one_wave_hold_the_round_and_resume_as_themsel
     assert llm.requests[3] == held and store.untriaged(project.id) == []  # resent as itself, alone
 
 
-def test_on_resume_with_a_held_request_the_first_batch_goes_alone_and_stops_the_rest(tmp_path):
+def test_after_a_held_request_the_wave_still_goes_out_together(tmp_path, monkeypatch):
+    """Live 2026-12-11: after one network drop, every later wave sent its first batch alone (1.6 in flight, not 3)."""
     from project_watch.studio import parallel_steps
-    store, project, pipeline = _setup(tmp_path, 60)
+    store, project, pipeline = _setup(tmp_path, 40)
     execution, _ = job(store, project)
-    queue = [row['id'] for row in store.untriaged(project.id, limit=60)]
-    llm = Screener(fail={queue[0]: 'project_paused'})
-    real = parallel_steps.unresolved
-    parallel_steps.unresolved = lambda _execution: True
-    try:
-        with pytest.raises(ModelError):
-            screen(pipeline, store, project, llm, execution)
-        assert len(llm.requests) == 1  # nothing else was sent after the first stopped
-        llm.fail = {}
-        screen(pipeline, store, project, llm, execution)
-    finally:
-        parallel_steps.unresolved = real
-    assert llm.requests[1] == tuple(queue[:20]) and store.untriaged(project.id) == []
+    monkeypatch.setattr(parallel_steps, 'unresolved', lambda _execution: True)  # this job holds a request
+    queue = [row['id'] for row in store.untriaged(project.id, limit=40)]
+    # The held batch is refused before it is sent (nothing paid); the others are answered and saved.
+    llm = Screener(fail={queue[0]: 'unknown_not_resent'})
+    screen(pipeline, store, project, llm, execution)
+    assert llm.peak == 2  # both batches at once; the first was not sent alone
+    items = store.list_items(project_id=project.id, include_dismissed=True)
+    assert store.untriaged(project.id) == [] and sum(i['importance'] == 'notable' for i in items) == 20
+    assert sum('中断' in i['impact'] for i in items) == 20
