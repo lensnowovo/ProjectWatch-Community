@@ -488,8 +488,10 @@ class JobExecution:
 
     def http(self, original, classify, *, public_read=None):
         def send(method, url, headers, body, timeout):
+            from project_watch.studio.http import JOURNAL_BODY
             kind, provider = classify(url)
-            digest = hashlib.sha256(json.dumps([method, url, sorted(headers.items())]).encode() + (body or b"")).hexdigest()
+            journaled = JOURNAL_BODY.get() or body
+            digest = hashlib.sha256(json.dumps([method, url, sorted(headers.items())]).encode() + (journaled or b"")).hexdigest()
             return self.call(kind, digest, lambda: original.transport(method, url, headers, body, timeout),
                              provider=provider, read_only=method == "GET", timeout=timeout,
                              public_read=bool(public_read and public_read(method, url, headers, body)))

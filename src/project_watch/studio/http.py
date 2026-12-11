@@ -61,6 +61,10 @@ class Response:
 Transport = Callable[[str, str, dict[str, str], bytes | None, float | None], Response]
 
 TRANSPORT_OWNER = ContextVar('projectwatch_transport_owner', default=None)
+# The body a request is journaled under, when that differs from the body sent: the one
+# automatic resend of a cut stream goes out without streaming, yet it is the same logical
+# request, so it must take that request's resend slot (and replay from it), never a new key.
+JOURNAL_BODY = ContextVar('projectwatch_journal_body', default=None)
 _PATIENT_LOCK = threading.Lock()
 _PATIENT_REQUESTS = set()
 
