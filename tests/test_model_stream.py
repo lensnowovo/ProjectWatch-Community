@@ -45,10 +45,22 @@ class Stream(io.BytesIO):
 def fake_network(monkeypatch, data, on_read=None, content_type=None):
     opened = []
     class NetworkStream(Stream):
+        length, chunked = None, False  # a whole (not streamed) reply is read as a body
+
         def readline(self, size=-1):
             if on_read:
                 on_read()
             return super().readline(size)
+
+        def read(self, size=-1):
+            if on_read:
+                on_read()
+            return super().read(size)
+
+        def read1(self, size=-1):
+            if on_read:
+                on_read()
+            return super().read1(size)
     def open_(request, timeout):
         opened.append((json.loads(request.data), timeout))
         response = NetworkStream(data)
@@ -148,7 +160,12 @@ def test_a_disconnect_is_resent_once_then_held_and_not_resent_after_restart(tmp_
     store, _, job = setup(tmp_path)
     execution = JobExecution(store, job)
     execution.checkpoint('already-saved', {'kept': True})
-    opened = fake_network(monkeypatch, event({'content': '{"a":'}))
+    opened = []
+
+    def drop_the_whole_resend():
+        if len(opened) == 2:  # the resend goes out whole (not streamed); its connection drops too
+            raise ConnectionResetError('synthetic reset')
+    opened = fake_network(monkeypatch, event({'content': '{"a":'}), on_read=drop_the_whole_resend)
     options = job_structured_options(execution, config())
     for _ in range(2):
         http = execution.http(Http(urllib_transport()), lambda u: ('model', 'synthetic'))
@@ -332,7 +349,12 @@ def test_documented_end_is_isolated_at_an_independent_step(tmp_path, monkeypatch
 def test_an_undocumented_end_is_resent_once_then_stays_unknown_and_names_the_value(tmp_path, monkeypatch):
     store, _, job = setup(tmp_path)
     execution = JobExecution(store, job)
-    opened = fake_network(monkeypatch, ended('tool_calls'))
+    opened = []
+
+    def drop_the_whole_resend():
+        if len(opened) == 2:
+            raise ConnectionResetError('synthetic reset')
+    opened = fake_network(monkeypatch, ended('tool_calls'), on_read=drop_the_whole_resend)
     http = execution.http(Http(urllib_transport()), lambda u: ('model', 'synthetic'))
     with pytest.raises(ModelError) as error:
         LLM(config(), http, json_options=job_structured_options(execution, config())).json('s', 'u')

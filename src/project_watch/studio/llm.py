@@ -19,6 +19,9 @@ from project_watch.studio.model_errors import MESSAGES, classify
 from project_watch.studio.settings import ModelConfig
 from project_watch.studio.usage import token_count
 
+# The one resend of a cut stream is read whole: a looping reply cannot be stopped early, so its
+# output is bounded (the largest live reply was about 9,000 tokens; a loop ran to 131,072).
+RESEND_MAX_TOKENS = 32768
 # Learned per endpoint+model: the largest max_tokens the provider accepted after a rejection.
 _CEILINGS: dict[tuple[str, str, str], int] = {}
 # Provider capability, not a research quota. Confirmed by the official endpoint's
@@ -218,12 +221,27 @@ class LLM:
                         payload["reasoning_effort"] = reasoning_effort
                     if stream:
                         payload['stream'] = True
-                    response = self.http.post_json(
-                        f"{cfg.base_url}/chat/completions",
-                        payload,
-                        headers={"Authorization": f"Bearer {cfg.api_key}"},
-                        timeout=None,
-                    )
+                    token = None
+                    if stream and resent:
+                        # The one resend of a cut stream goes out without streaming. GLM's content
+                        # filter closes a stream with no end event or reason, which reads like a
+                        # network drop; the same request answered whole returns its named refusal
+                        # (1301) or the full reply. It keeps the streamed request's journal slot.
+                        from project_watch.studio.http import JOURNAL_BODY
+                        token = JOURNAL_BODY.set(json.dumps(payload, ensure_ascii=False).encode('utf-8'))
+                        # Read whole, a looping reply cannot be stopped early: bound what it can bill.
+                        payload = {**{k: v for k, v in payload.items() if k != 'stream'},
+                                   'max_tokens': min(budget, RESEND_MAX_TOKENS)}
+                    try:
+                        response = self.http.post_json(
+                            f"{cfg.base_url}/chat/completions",
+                            payload,
+                            headers={"Authorization": f"Bearer {cfg.api_key}"},
+                            timeout=None,
+                        )
+                    finally:
+                        if token is not None:
+                            JOURNAL_BODY.reset(token)
             except HttpError as exc:
                 if exc.code == 'request_cancelled':
                     raise ModelError('已停止本次处理，已有结果保留', code=exc.code) from exc
@@ -263,7 +281,7 @@ class LLM:
                 if isinstance(error, dict) and str(error.get('code')) == '1301':
                     raise ModelError('模型服务拒绝分析本批内容；已保留资料和响应，未自动重发',
                                      code='model_content_rejected', status=response.status)
-            if response.status in (400, 422) and budget > 1024:
+            if response.status in (400, 422) and budget > 1024 and not (stream and resent):
                 message = response.text()[:2000] if hasattr(response, "text") else ""
                 if _LIMIT_HINT.search(message):
                     # The provider's output ceiling is lower than requested: step down and remember it.

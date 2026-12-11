@@ -241,3 +241,81 @@ def test_each_request_of_a_resend_keeps_its_own_diagnostic(env):
         saved = {r[0][len('call_error:'):][40:]: json.loads(r[1])['auto_resend']
                  for r in db.execute("SELECT stage,data FROM studio_job_checkpoints WHERE stage LIKE 'call_error:%'")}
     assert saved == {'': True, ':429:1': False}
+
+
+def glm():
+    return ModelConfig(base_url='https://open.bigmodel.cn/api/coding/paas/v4', model='glm-5.3-flash', api_key='fake')
+
+
+def streamed_then(second):
+    """A cut stream, then ``second`` (status, body) for the resend; records every body sent."""
+    bodies = []
+
+    def transport(method, url, headers, body, timeout):
+        bodies.append(json.loads(body))
+        if len(bodies) == 1:
+            cut()()
+        return Response(second[0], {'content-type': 'application/json'}, json.dumps(second[1]).encode())
+    return transport, bodies
+
+
+def test_a_cut_stream_is_resent_whole_and_a_filter_refusal_is_named_not_held(env, monkeypatch):
+    """Live 2026-12-11: GLM's content filter closes a stream with no end or reason; answered whole,
+    the same prompt is refused with code 1301."""
+    from project_watch.studio import llm as llm_module
+    monkeypatch.setattr(llm_module.time, 'sleep', lambda seconds: None)
+    store, pid = env
+    work = job(store, pid, 'analyze')
+    transport, bodies = streamed_then((400, {'error': {'code': '1301', 'message': 'private'}}))
+    http = work.http(SimpleNamespace(transport=transport), lambda url: ('model', 'synthetic-provider'))
+    with pytest.raises(ModelError) as caught:
+        LLM(glm(), http).complete('system', 'user', stream=True)
+    assert caught.value.code == 'model_content_rejected'
+    assert bodies[0]['stream'] is True and 'stream' not in bodies[1]
+    same = lambda body: {k: v for k, v in body.items() if k not in ('stream', 'max_tokens')}  # noqa: E731
+    assert same(bodies[0]) == same(bodies[1])  # otherwise the same request; only its output is bounded
+    # The resend took the streamed request's single slot; nothing is left unresolved.
+    assert calls(store) == [('', dispatch.RESENT, dispatch.CUT_RESEND), (':429:1', 'completed', 0)]
+    assert work.usage()['model']['unknown'] == 0
+    # Asked again (a resume), the refusal is replayed from the journal, not sent a third time.
+    with pytest.raises(ModelError, match='拒绝'):
+        LLM(glm(), http).complete('system', 'user', stream=True)
+    assert len(bodies) == 2
+
+
+def test_a_cut_stream_from_a_network_drop_returns_the_whole_reply(env, monkeypatch):
+    from project_watch.studio import llm as llm_module
+    monkeypatch.setattr(llm_module.time, 'sleep', lambda seconds: None)
+    store, pid = env
+    work = job(store, pid, 'analyze')
+    reply = {'choices': [{'message': {'content': '合成回答'}, 'finish_reason': 'stop'}],
+             'usage': {'prompt_tokens': 3, 'completion_tokens': 2}}
+    transport, bodies = streamed_then((200, reply))
+    http = work.http(SimpleNamespace(transport=transport), lambda url: ('model', 'synthetic-provider'))
+    assert LLM(glm(), http).complete('system', 'user', stream=True) == '合成回答'
+    assert 'stream' not in bodies[1] and calls(store)[1] == (':429:1', 'completed', 0)
+    assert LLM(glm(), http).complete('system', 'user', stream=True) == '合成回答' and len(bodies) == 2
+
+
+def test_a_whole_resend_that_is_refused_for_its_length_is_not_negotiated_down(env, monkeypatch):
+    from project_watch.studio import llm as llm_module
+    monkeypatch.setattr(llm_module.time, 'sleep', lambda seconds: None)
+    store, pid = env
+    work = job(store, pid, 'analyze')
+    transport, bodies = streamed_then((400, {'error': {'code': '1210', 'message': 'max_tokens must be <= 4096'}}))
+    http = work.http(SimpleNamespace(transport=transport), lambda url: ('model', 'synthetic-provider'))
+    with pytest.raises(ModelError):
+        LLM(glm(), http).complete('system', 'user', stream=True, max_tokens=8000)
+    assert len(bodies) == 2  # one resend only; a third request with a smaller limit is never made
+
+
+def test_a_whole_resend_bounds_what_a_looping_reply_can_bill(env, monkeypatch):
+    from project_watch.studio import llm as llm_module
+    monkeypatch.setattr(llm_module.time, 'sleep', lambda seconds: None)
+    store, pid = env
+    work = job(store, pid, 'analyze')
+    reply = {'choices': [{'message': {'content': '合成回答'}, 'finish_reason': 'stop'}]}
+    transport, bodies = streamed_then((200, reply))
+    http = work.http(SimpleNamespace(transport=transport), lambda url: ('model', 'synthetic-provider'))
+    LLM(glm(), http).complete('system', 'user', stream=True, max_tokens=131072)
+    assert bodies[0]['max_tokens'] == 131072 and bodies[1]['max_tokens'] == llm_module.RESEND_MAX_TOKENS
